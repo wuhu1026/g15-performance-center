@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 构建缓存
+.build/
+.build_tmp/
+build/
+dist/
+*.spec
+
+# 虚拟环境
+.venv/
+venv/
+
+# 编辑器
+.idea/
+.vscode/
+
+# 工作区本地数据
+.workbuddy/
