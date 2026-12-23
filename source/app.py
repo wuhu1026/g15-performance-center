@@ -81,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.preview and not args.selftest:
         setup_logging()
+        try:
+            import updater
+
+            updater.cleanup_old_versions()
+        except Exception:
+            pass
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

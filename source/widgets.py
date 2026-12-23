@@ -2,6 +2,8 @@
 """界面基础组件：全部使用 QPainter 自绘，保证一致的深色玻璃质感。"""
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import (
     QEasingCurve,
     QPointF,
@@ -25,12 +27,20 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from icons import paint_bolt, paint_display_glyph, paint_mode_glyph
+from icons import (
+    paint_bolt,
+    paint_display_glyph,
+    paint_gear_glyph,
+    paint_history_glyph,
+    paint_mode_glyph,
+    paint_update_glyph,
+)
 from theme import (
     COLOR_BAD,
     COLOR_OK,
@@ -1348,20 +1358,36 @@ class _GlyphTile(QWidget):
         p.setBrush(tile)
         p.drawRoundedRect(QRectF(0.5, 0.5, 41.0, 41.0), 12.0, 12.0)
         glyph_col = _mix(a1, QColor("#FFFFFF"), 0.62)
-        paint_display_glyph(p, QRectF(8.0, 8.0, 26.0, 26.0), glyph_col, tile)
+        rect = QRectF(8.0, 8.0, 26.0, 26.0)
+        if self._kind == "update":
+            paint_update_glyph(p, rect, glyph_col, tile)
+        elif self._kind == "history":
+            paint_history_glyph(p, rect, glyph_col, tile)
+        elif self._kind == "settings":
+            paint_gear_glyph(p, rect, glyph_col, tile)
+        else:
+            paint_display_glyph(p, rect, glyph_col, tile)
         p.end()
 
 
 # ────────────────────────────────────────────────────────────────────────
 class DisplayPanel(Card):
-    """显示输出面板：当前输出方式 + 混合/独显切换开关 + NVIDIA 设置入口。"""
+    """显卡直连面板：只读状态（已直连 / 混合 / 读不到）+ 切换开关 + NVIDIA 设置入口。
+
+    · 状态只接受「已直连 / 混合 / 读不到」三种标签；
+    · 状态为「读不到」时不显示拨动开关（避免误操作，也不会显示成“未开启”）。
+    """
 
     chosen = Signal(str)
+
+    STATUS_LABELS = ("已直连", "混合", "读不到")
+    _STATUS_COLORS = {"已直连": "#F0F6FE", "混合": "#F0F6FE", "读不到": "#93A5BC"}
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._busy = False
         self._can_switch = False
+        self._status = "读不到"
         self._accent = (QColor("#4E9EFF"), QColor("#5FD0FF"))
         self.setFixedHeight(76)
 
@@ -1375,16 +1401,17 @@ class DisplayPanel(Card):
         col = QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
-        self.lbl_title = QLabel("显示输出")
+        self.lbl_title = QLabel("显卡直连")
         self.lbl_title.setFont(font(12, 600, spacing=1.4))
         self.lbl_title.setStyleSheet(f"color: {TEXT_SOFT};")
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(9)
-        self.lbl_mode = QLabel("正在读取…")
+        self.lbl_mode = QLabel("读不到")
         self.lbl_mode.setFont(font(17, 700))
-        self.lbl_mode.setStyleSheet("color: #F0F6FE;")
-        self.lbl_hint = QLabel("")
+        self.lbl_mode.setStyleSheet("color: #93A5BC;")
+        self.lbl_mode.setMinimumWidth(56)
+        self.lbl_hint = QLabel("正在读取显卡直连状态…")
         self.lbl_hint.setFont(font(11))
         self.lbl_hint.setStyleSheet(f"color: {TEXT3};")
         row.addWidget(self.lbl_mode)
@@ -1403,16 +1430,17 @@ class DisplayPanel(Card):
             accent=("#4E9EFF", "#5FD0FF"),
         )
         self.toggle.chosen.connect(self._on_toggle_chosen)
+        self.toggle.setVisible(False)
         right.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignRight)
         self.link = TextLink("NVIDIA 显示设置")
         right.addWidget(self.link, 0, Qt.AlignmentFlag.AlignRight)
         h.addLayout(right)
 
         self.setToolTip(
-            "显示输出：决定内屏由核显（混合输出）还是独显（独显直连）驱动。\n"
-            "· 由 BIOS 的 Enable Hybrid Graphics / Advanced Optimus 决定是否允许混合输出；\n"
-            "· 开启混合输出并重启后，可在本机热切换（无需重启）；\n"
-            "· 也可点右下「NVIDIA 显示设置」在 NVIDIA 控制面板 → 3D 设置 → 管理显示模式 中切换。"
+            "显卡直连（只读状态）：仅显示「已直连 / 混合 / 读不到」之一。\n"
+            "· 按机型读取戴尔 BIOS 的 HybridGraphics（MUX）属性、NVIDIA DDS 状态与核显状态；\n"
+            "· 状态为「读不到」时不会当作未开启，也不显示切换开关，避免误操作；\n"
+            "· 也可点右下「NVIDIA 显示设置」在 NVIDIA 控制面板 → 3D 设置 → 管理显示模式 中查看。"
         )
 
     # ---- 接口 ----
@@ -1421,6 +1449,9 @@ class DisplayPanel(Card):
         self._tile.set_accent(c1, c2)
         self.toggle.set_accent(c1, c2)
         self.update()
+
+    def status(self) -> str:
+        return self._status
 
     def set_state(
         self,
@@ -1431,14 +1462,20 @@ class DisplayPanel(Card):
         busy: bool = False,
     ) -> None:
         self._busy = bool(busy)
-        self._can_switch = bool(can_switch)
-        self.lbl_mode.setText(name)
+        status = name if name in self.STATUS_LABELS else "读不到"
+        self._status = status
+        known = status in ("已直连", "混合") and effective in ("dgpu", "hybrid")
+        self._can_switch = bool(can_switch) and known
+        self.lbl_mode.setText(status)
+        self.lbl_mode.setStyleSheet(f"color: {self._STATUS_COLORS[status]};")
         self.lbl_hint.setText(hint)
-        if effective in ("hybrid", "dgpu"):
+        self.toggle.setVisible(known)
+        if known:
             self.toggle.set_value(effective, animate=True)
+            self.toggle.set_enabled(self._can_switch and not self._busy)
         else:
             self.toggle.set_value(None)
-        self.toggle.set_enabled(self._can_switch and not self._busy)
+            self.toggle.set_enabled(False)
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
@@ -1447,7 +1484,7 @@ class DisplayPanel(Card):
             self.lbl_hint.setText("正在切换，请稍候…")
 
     def _on_toggle_chosen(self, key: str) -> None:
-        if self._busy or not self._can_switch:
+        if self._busy or not self._can_switch or self._status == "读不到":
             return
         self.chosen.emit(key)
 
@@ -1474,6 +1511,12 @@ class DialogButton(QAbstractButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
+    def set_text(self, text: str) -> None:
+        self._text = text
+        fm = QFontMetricsF(self._font)
+        self.setFixedSize(max(76, int(fm.horizontalAdvance(text)) + 34), 34)
+        self.update()
+
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hover = True
         self.update()
@@ -1487,6 +1530,8 @@ class DialogButton(QAbstractButton):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not self.isEnabled():
+            p.setOpacity(0.5)
         w, h = float(self.width()), float(self.height())
         r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
         if self._primary:
@@ -1597,6 +1642,680 @@ class ChoiceDialog(QDialog):
         self.adjustSize()
         self.exec()
         return self.choice
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(self._card.geometry())
+        m = 18
+        for i in range(m, 0, -1):
+            t = i / float(m)
+            alpha = int(84 * (1.0 - t) ** 2.2)
+            if alpha <= 0:
+                continue
+            p.setBrush(QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(
+                r.adjusted(-i, -i + 3.0, i, i + 3.0),
+                18.0 + i * 0.6,
+                18.0 + i * 0.6,
+            )
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class NavButton(QAbstractButton):
+    """顶部导航项（控制台 / 设置）：胶囊高亮当前页。"""
+
+    def __init__(self, text: str, accent: str = "#4E9EFF", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._checked = False
+        self._hover = False
+        self._accent = QColor(accent)
+        self._font = font(12, 600)
+        fm = QFontMetricsF(self._font)
+        self.setFixedSize(int(fm.horizontalAdvance(text)) + 30, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def setChecked(self, checked: bool) -> None:  # noqa: N802
+        checked = bool(checked)
+        if self._checked != checked:
+            self._checked = checked
+            self.update()
+
+    def isChecked(self) -> bool:  # noqa: N802
+        return self._checked
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        if self._checked:
+            tint = QColor(self._accent)
+            tint.setAlpha(44)
+            border = QColor(self._accent)
+            border.setAlpha(130)
+            p.setPen(QPen(border, 1.0))
+            p.setBrush(tint)
+        elif self._hover:
+            p.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+            p.setBrush(QColor(255, 255, 255, 16))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 8))
+        p.drawRoundedRect(r, 14.0, 14.0)
+        p.setFont(self._font)
+        if self._checked:
+            col = QColor("#FFFFFF")
+        elif self._hover:
+            col = QColor("#DCE7F5")
+        else:
+            col = QColor("#8FA3BC")
+        p.setPen(col)
+        p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self._text)
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class UpdatePill(QAbstractButton):
+    """标题栏的「发现新版本」提示胶囊，点击进入设置页。"""
+
+    def __init__(
+        self,
+        text: str = "发现新版本",
+        accent: tuple[str, str] = ("#8F7BFF", "#5EC8FF"),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._accent = (QColor(accent[0]), QColor(accent[1]))
+        self._hover = False
+        self._font = font(11, 600)
+        self._resize()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip("发现新版本，点击前往「设置 → 检查更新」查看并选择是否更新")
+
+    def _resize(self) -> None:
+        fm = QFontMetricsF(self._font)
+        self.setFixedSize(int(fm.horizontalAdvance(self._text)) + 40, 26)
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self._resize()
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        g = QLinearGradient(r.topLeft(), r.topRight())
+        a = 70 if self._hover else 46
+        c1 = QColor(self._accent[0])
+        c1.setAlpha(a)
+        c2 = QColor(self._accent[1])
+        c2.setAlpha(a)
+        g.setColorAt(0.0, c1)
+        g.setColorAt(1.0, c2)
+        border = QColor(self._accent[1])
+        border.setAlpha(150 if self._hover else 105)
+        p.setPen(QPen(border, 1.0))
+        p.setBrush(g)
+        p.drawRoundedRect(r, 13.0, 13.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(14.0, h / 2.0), 2.8, 2.8)
+        p.setFont(self._font)
+        p.setPen(QColor("#F4EFFF"))
+        p.drawText(
+            QRectF(23.0, 0.0, w - 28.0, h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._text,
+        )
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class _TintBox(QWidget):
+    """带主题色淡底圆角框（更新详情等）。"""
+
+    def __init__(
+        self,
+        accent: tuple[str, str] = ("#8F7BFF", "#5EC8FF"),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._accent = (QColor(accent[0]), QColor(accent[1]))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        a1, a2 = self._accent
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        g.setColorAt(0.0, QColor(a1.red(), a1.green(), a1.blue(), 30))
+        g.setColorAt(1.0, QColor(a2.red(), a2.green(), a2.blue(), 12))
+        p.setPen(QPen(QColor(a1.red(), a1.green(), a1.blue(), 70), 1.0))
+        p.setBrush(g)
+        p.drawRoundedRect(r, 12.0, 12.0)
+        p.end()
+
+
+class SlimBar(QWidget):
+    """细进度条。"""
+
+    def __init__(
+        self,
+        accent: tuple[str, str] = ("#8F7BFF", "#5EC8FF"),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._value = 0.0
+        self._accent = (QColor(accent[0]), QColor(accent[1]))
+        self.setFixedHeight(6)
+        self.setMinimumWidth(120)
+
+    def value(self) -> float:
+        return self._value
+
+    def set_value(self, value: float) -> None:
+        v = max(0.0, min(1.0, float(value)))
+        if abs(v - self._value) > 0.002 or v in (0.0, 1.0):
+            self._value = v
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        rad = h / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 22))
+        p.drawRoundedRect(QRectF(0.0, 0.0, w, h), rad, rad)
+        if self._value > 0.0:
+            fw = max(h, w * self._value)
+            g = QLinearGradient(0.0, 0.0, fw, 0.0)
+            g.setColorAt(0.0, self._accent[0])
+            g.setColorAt(1.0, self._accent[1])
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(0.0, 0.0, min(w, fw), h), rad, rad)
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class UpdateCard(Card):
+    """设置页「检查更新」卡片：当前版本 + 手动检查 + 新版本详情 / 下载进度。"""
+
+    check_requested = Signal()
+    update_requested = Signal()
+    skip_requested = Signal()
+
+    _STATUS_COLORS = {
+        "idle": TEXT2,
+        "checking": COLOR_WARN,
+        "ok": COLOR_OK,
+        "available": "#B9A8FF",
+        "error": "#FF8585",
+        "downloading": "#B9A8FF",
+        "downloaded": COLOR_OK,
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._info: dict | None = None
+        self._downloading = False
+        self._downloaded = False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 18, 22, 18)
+        v.setSpacing(0)
+
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        self._tile = _GlyphTile("update", ("#8F7BFF", "#5EC8FF"))
+        top.addWidget(self._tile, 0, Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(3)
+        self.lbl_title = QLabel("检查更新")
+        self.lbl_title.setFont(font(15, 600))
+        self.lbl_title.setStyleSheet("color: #EEF4FC;")
+        self.lbl_ver = QLabel("当前版本")
+        self.lbl_ver.setFont(font(11))
+        self.lbl_ver.setStyleSheet(f"color: {TEXT3};")
+        col.addWidget(self.lbl_title)
+        col.addWidget(self.lbl_ver)
+        top.addLayout(col, 1)
+        self.btn_check = DialogButton("检查更新", primary=True, accent="#8F7BFF")
+        self.btn_check.clicked.connect(self._on_check_clicked)
+        top.addWidget(self.btn_check, 0, Qt.AlignmentFlag.AlignVCenter)
+        v.addLayout(top)
+        v.addSpacing(12)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_status.setFont(font(12))
+        self._set_status("idle", "尚未检查更新")
+        v.addWidget(self.lbl_status)
+
+        # 新版本详情框（默认隐藏）
+        self._box_wrap = QWidget()
+        wrap = QVBoxLayout(self._box_wrap)
+        wrap.setContentsMargins(0, 12, 0, 0)
+        wrap.setSpacing(0)
+        self.box = _TintBox(("#8F7BFF", "#5EC8FF"))
+        wrap.addWidget(self.box)
+        bv = QVBoxLayout(self.box)
+        bv.setContentsMargins(16, 14, 16, 14)
+        bv.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.lbl_new = QLabel("")
+        self.lbl_new.setFont(font(13, 600))
+        self.lbl_new.setStyleSheet("color: #EDE8FF;")
+        self.lbl_new_date = QLabel("")
+        self.lbl_new_date.setFont(font(11))
+        self.lbl_new_date.setStyleSheet(f"color: {TEXT3};")
+        head.addWidget(self.lbl_new)
+        head.addStretch(1)
+        head.addWidget(self.lbl_new_date)
+        bv.addLayout(head)
+        bv.addSpacing(6)
+
+        self.lbl_notes = QLabel("")
+        self.lbl_notes.setFont(font(12))
+        self.lbl_notes.setWordWrap(True)
+        self.lbl_notes.setStyleSheet("color: #B9C6DA;")
+        self.lbl_notes.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        bv.addWidget(self.lbl_notes)
+        bv.addSpacing(10)
+
+        self.bar = SlimBar(("#8F7BFF", "#5EC8FF"))
+        self.bar.setVisible(False)
+        bv.addWidget(self.bar)
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setFont(font(11))
+        self.lbl_progress.setStyleSheet(f"color: {TEXT2};")
+        self.lbl_progress.setVisible(False)
+        bv.addSpacing(4)
+        bv.addWidget(self.lbl_progress)
+        bv.addSpacing(12)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addStretch(1)
+        self.btn_skip = DialogButton("暂不更新", primary=False)
+        self.btn_skip.clicked.connect(self._on_skip_clicked)
+        self.btn_update = DialogButton("立即更新", primary=True, accent="#8F7BFF")
+        self.btn_update.clicked.connect(self._on_update_clicked)
+        row.addWidget(self.btn_skip)
+        row.addWidget(self.btn_update)
+        bv.addLayout(row)
+
+        self._box_wrap.setVisible(False)
+        v.addWidget(self._box_wrap)
+
+    # ---- 接口 ----
+    def set_version(self, version: str, date: str) -> None:
+        self.lbl_ver.setText(f"当前版本 v{version} · 发布于 {date}")
+
+    def set_status(self, kind: str, text: str) -> None:
+        self._set_status(kind, text)
+
+    def _set_status(self, kind: str, text: str) -> None:
+        color = self._STATUS_COLORS.get(kind, TEXT2)
+        safe = html.escape(str(text))
+        self.lbl_status.setText(
+            f'<span style="color:{color}; font-size:13px;">●</span>&nbsp;'
+            f'<span style="color:{TEXT2}; font-size:12px;">{safe}</span>'
+        )
+
+    def set_checking(self, checking: bool) -> None:
+        self.btn_check.setEnabled(not checking and not self._downloading)
+        self.btn_check.set_text("检查中…" if checking else "检查更新")
+
+    def show_update(self, info: dict) -> None:
+        self._info = dict(info or {})
+        self._downloading = False
+        self._downloaded = False
+        ver = str(self._info.get("version") or "")
+        date = str(self._info.get("published_at") or "")
+        self.lbl_new.setText(f"新版本 v{ver}")
+        self.lbl_new_date.setText(f"{date} 发布" if date else "")
+        notes = (str(self._info.get("notes") or "")).strip()
+        if not notes:
+            notes = "本次更新包含问题修复与体验改进，建议更新到最新版本。"
+        if len(notes) > 420:
+            notes = notes[:420].rstrip() + "……"
+        self.lbl_notes.setText(notes)
+        self._set_box_state("info")
+        self.btn_skip.set_text("暂不更新")
+        self.btn_update.set_text("立即更新" if self._info.get("exe_url") else "打开发布页面")
+        self._box_wrap.setVisible(True)
+
+    def hide_update(self) -> None:
+        self._info = None
+        self._downloading = False
+        self._downloaded = False
+        self._box_wrap.setVisible(False)
+
+    def _set_box_state(self, state: str) -> None:
+        if state == "info":
+            self.lbl_notes.setVisible(True)
+            self.bar.setVisible(False)
+            self.lbl_progress.setVisible(False)
+            self.btn_skip.setVisible(True)
+            self.btn_skip.setEnabled(True)
+            self.btn_update.setEnabled(True)
+        elif state == "downloading":
+            self.lbl_notes.setVisible(False)
+            self.bar.setVisible(True)
+            self.lbl_progress.setVisible(True)
+            self.btn_skip.setEnabled(False)
+            self.btn_update.setEnabled(False)
+        elif state == "downloaded":
+            self.lbl_notes.setVisible(False)
+            self.bar.setVisible(True)
+            self.bar.set_value(1.0)
+            self.lbl_progress.setVisible(True)
+            self.btn_skip.setVisible(True)
+            self.btn_skip.setEnabled(True)
+            self.btn_update.setEnabled(True)
+
+    def set_downloading(self, active: bool, pct: float = 0.0, text: str = "") -> None:
+        self._downloading = bool(active)
+        if active:
+            self._set_box_state("downloading")
+            self.bar.set_value(pct)
+            self.lbl_progress.setText(text or f"正在下载… {int(pct * 100)}%")
+            self.btn_update.set_text("正在下载…")
+        else:
+            self._set_box_state("info")
+            self.btn_update.set_text(
+                "立即更新" if (self._info or {}).get("exe_url") else "打开发布页面"
+            )
+
+    def set_downloaded(self) -> None:
+        self._downloading = False
+        self._downloaded = True
+        self._set_box_state("downloaded")
+        self.lbl_progress.setText("安装包已下载完成，等待安装")
+        self.btn_skip.set_text("稍后安装")
+        self.btn_update.set_text("立即重启并更新")
+
+    def set_download_failed(self) -> None:
+        self._downloading = False
+        self._downloaded = False
+        self._set_box_state("info")
+        self.btn_skip.set_text("暂不更新")
+        self.btn_update.set_text(
+            "重试下载" if (self._info or {}).get("exe_url") else "打开发布页面"
+        )
+
+    # ---- 事件 ----
+    def _on_check_clicked(self) -> None:
+        if self.btn_check.isEnabled():
+            self.check_requested.emit()
+
+    def _on_update_clicked(self) -> None:
+        if self.btn_update.isEnabled() and self._info is not None:
+            self.update_requested.emit()
+
+    def _on_skip_clicked(self) -> None:
+        if self.btn_skip.isEnabled():
+            self.skip_requested.emit()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class EntryCard(Card):
+    """设置页可点击入口卡片（更新记录）。"""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        kind: str,
+        title: str,
+        desc: str,
+        accent: tuple[str, str] = ("#8F7BFF", "#5EC8FF"),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._hover = False
+        self.setFixedHeight(76)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        h = QHBoxLayout(self)
+        h.setContentsMargins(20, 10, 18, 10)
+        h.setSpacing(14)
+        self._tile = _GlyphTile(kind, accent)
+        h.addWidget(self._tile, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setFont(font(14, 600))
+        self.lbl_title.setStyleSheet("color: #EEF4FC;")
+        self.lbl_desc = QLabel(desc)
+        self.lbl_desc.setFont(font(11))
+        self.lbl_desc.setStyleSheet(f"color: {TEXT3};")
+        col.addWidget(self.lbl_title)
+        col.addWidget(self.lbl_desc)
+        h.addLayout(col, 1)
+
+        self._chevron = QLabel("›")
+        self._chevron.setFont(font(20, 500))
+        self._chevron.setStyleSheet("color: #7C8FA9; padding-bottom: 2px;")
+        self._chevron.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._chevron.setFixedWidth(14)
+        h.addWidget(self._chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_desc(self, text: str) -> None:
+        self.lbl_desc.setText(text)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        # 显式接收按下事件，避免冒泡到窗口拖动
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            inside = self.rect().contains(event.position().toPoint())
+            event.accept()
+            if inside:
+                self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._hover:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 12))
+            w, h = float(self.width()), float(self.height())
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), RADIUS_CARD, RADIUS_CARD)
+            p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class ChangelogDialog(QDialog):
+    """更新记录弹窗：按版本倒序展示各版本的新增内容与修复。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        entries: list[dict],
+        current_version: str,
+        width: int = 520,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setWindowTitle("更新记录")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 18, 18, 18)
+        card = _DialogCard(self)
+        outer.addWidget(card)
+        self._card = card
+
+        v = QVBoxLayout(card)
+        v.setContentsMargins(26, 22, 26, 20)
+        v.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        lbl_title = QLabel("更新记录")
+        lbl_title.setFont(font(16, 600))
+        lbl_title.setStyleSheet("color: #F2F7FE;")
+        lbl_cur = QLabel(f"当前版本 v{current_version}")
+        lbl_cur.setFont(font(11, 500))
+        lbl_cur.setStyleSheet("color: #B9A8FF;")
+        head.addWidget(lbl_title)
+        head.addStretch(1)
+        head.addWidget(lbl_cur)
+        v.addLayout(head)
+        v.addSpacing(4)
+        lbl_sub = QLabel("G15 性能中心 · 版本更新历史")
+        lbl_sub.setFont(font(11))
+        lbl_sub.setStyleSheet(f"color: {TEXT3};")
+        v.addWidget(lbl_sub)
+        v.addSpacing(14)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; margin: 2px 0; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.18); border-radius: 3px; min-height: 24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        iv = QVBoxLayout(inner)
+        iv.setContentsMargins(0, 0, 10, 0)
+        iv.setSpacing(0)
+        for i, entry in enumerate(entries):
+            iv.addWidget(self._build_entry(entry, is_current=(i == 0)))
+        iv.addStretch(1)
+        scroll.setWidget(inner)
+        inner.adjustSize()
+        want = int(inner.sizeHint().height())
+        scroll.setFixedHeight(max(150, min(438, want)))
+        v.addWidget(scroll)
+        v.addSpacing(16)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = DialogButton("关闭", primary=True, accent="#8F7BFF")
+        btn.clicked.connect(self.accept)
+        row.addWidget(btn)
+        v.addLayout(row)
+
+        self.setFixedWidth(width + 36)
+
+    def _build_entry(self, entry: dict, is_current: bool) -> QWidget:
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 12)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        ver = QLabel(f"v{entry.get('version', '')}")
+        ver.setFont(font(14, 700, numeric=True))
+        ver.setStyleSheet("color: #EDF3FC;")
+        top.addWidget(ver)
+        if is_current:
+            chip = QLabel("当前版本")
+            chip.setFont(font(10, 600))
+            chip.setStyleSheet(
+                "color: #D9CFFF; background: rgba(143,123,255,0.18);"
+                " border: 1px solid rgba(143,123,255,0.36); border-radius: 8px;"
+                " padding: 1px 7px;"
+            )
+            top.addWidget(chip)
+        title = QLabel(str(entry.get("title", "")))
+        title.setFont(font(12, 600))
+        title.setStyleSheet("color: #C9D6E8;")
+        top.addWidget(title)
+        top.addStretch(1)
+        date = QLabel(str(entry.get("date", "")))
+        date.setFont(font(11))
+        date.setStyleSheet(f"color: {TEXT3};")
+        top.addWidget(date)
+        lay.addLayout(top)
+        lay.addSpacing(2)
+
+        for item in entry.get("items", []):
+            row = QLabel("· " + str(item))
+            row.setFont(font(12))
+            row.setWordWrap(True)
+            row.setStyleSheet("color: #A5B5CA;")
+            row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            lay.addWidget(row)
+
+        line = QWidget()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background: rgba(255,255,255,0.07);")
+        lay.addSpacing(8)
+        lay.addWidget(line)
+        return box
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:

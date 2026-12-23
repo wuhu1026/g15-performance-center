@@ -5,8 +5,11 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import logging
+import os
 import subprocess
 import threading
+import time
+import webbrowser
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
@@ -26,25 +29,33 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 import autostart
+import updater
 from display import describe_state, open_nvidia_settings
 from icons import app_icon, app_pixmap, tray_pixmap
 from theme import MODE_META, MODE_ORDER, TEXT3, font, mode_accent
 from widgets import (
+    ChangelogDialog,
     ChoiceDialog,
     DisplayPanel,
+    EntryCard,
     FanPanel,
     GaugeCard,
     HeroCard,
     LinkButton,
     ModeCard,
+    NavButton,
     PillSwitch,
     Surface,
+    TextLink,
+    UpdateCard,
+    UpdatePill,
     WinButton,
 )
 from worker import BackendWorker
@@ -55,6 +66,8 @@ APP_NAME = "G15 性能中心"
 WIN_W = 1010
 WIN_H = 720
 SHADOW_MARGIN = 16
+
+UPDATE_AUTO_INTERVAL_MS = 6 * 60 * 60 * 1000  # 驻留托盘时每 6 小时自动检查一次
 
 HOTKEY_ID = 0x4715
 VK_GKEY = 0x80
@@ -136,6 +149,9 @@ class MainWindow(QWidget):
     sig_set_failsafe = Signal(bool)
     sig_request_display = Signal(str)
     sig_autostart_result = Signal(bool, str, bool)  # ok, detail, want_enabled
+    sig_update_result = Signal(bool, object, str, bool)  # ok, info, error, manual
+    sig_update_progress = Signal(float, str)            # 0..1, text
+    sig_update_download_done = Signal(bool, str, str)   # ok, path, error
 
     def __init__(self, preview: bool = False) -> None:
         super().__init__(None)
@@ -161,6 +177,20 @@ class MainWindow(QWidget):
         self._display_busy = False
         self._worker: BackendWorker | None = None
         self._thread: QThread | None = None
+        # 更新模块状态
+        self._update_checking = False
+        self._update_info: dict | None = None
+        self._update_error = ""
+        self._update_checked_at = 0.0
+        self._update_downloading = False
+        self._update_download_path = ""
+        self._update_downloaded = False
+        self._update_progress = 0.0
+        self._update_progress_text = ""
+        self._update_status_kind = "idle"
+        self._update_status_text = "尚未检查更新"
+        self._update_skipped = ""
+        self._update_notified = ""
 
         self._settings = QSettings(
             QSettings.Format.IniFormat,
@@ -206,6 +236,14 @@ class MainWindow(QWidget):
         if not preview:
             self.sw_autostart.set_checked(autostart.is_enabled(), emit=False)
         self._refresh_tray()
+        self._refresh_settings_ui()
+        if not preview:
+            # 启动后自动检查一次更新；长期驻留托盘时每 6 小时再查一次
+            QTimer.singleShot(4000, self._auto_check_update)
+            self._update_timer = QTimer(self)
+            self._update_timer.setInterval(UPDATE_AUTO_INTERVAL_MS)
+            self._update_timer.timeout.connect(self._auto_check_update)
+            self._update_timer.start()
 
     # ────────────────────────────── 设置 ──────────────────────────────
     def _load_settings(self) -> None:
@@ -216,6 +254,12 @@ class MainWindow(QWidget):
         self._failsafe = _to_bool(s.value("failsafe", True), True)
         self._gpu_fan = _to_int(s.value("gpu_fan", 60), 60, 0, 100)
         self._cpu_fan = _to_int(s.value("cpu_fan", 60), 60, 0, 100)
+        self._update_skipped = str(s.value("update_skipped", "") or "")
+        self._update_notified = str(s.value("update_notified", "") or "")
+        try:
+            self._update_checked_at = float(s.value("update_checked_at", 0) or 0)
+        except (TypeError, ValueError):
+            self._update_checked_at = 0.0
 
     def _save_settings(self) -> None:
         s = self._settings
@@ -245,7 +289,7 @@ class MainWindow(QWidget):
         root.setContentsMargins(30, 16, 30, 16)
         root.setSpacing(0)
 
-        # ── 标题栏 ──
+        # ── 标题栏 + 顶部导航 ──
         header = QHBoxLayout()
         header.setSpacing(10)
         self._logo = QLabel()
@@ -261,6 +305,11 @@ class MainWindow(QWidget):
             " border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 10px;"
             " padding: 3px 10px;"
         )
+        self.nav_main = NavButton("控制台", accent="#4E9EFF")
+        self.nav_settings = NavButton("设置", accent="#8F7BFF")
+        self.nav_main.setChecked(True)
+        self.update_pill = UpdatePill("发现新版本")
+        self.update_pill.setVisible(False)
         self.btn_min = WinButton("min", "最小化到托盘")
         self.btn_close = WinButton("close", "关闭窗口并继续在托盘运行（退出请在托盘菜单中操作）")
         self.btn_min.clicked.connect(self.hide_to_tray)
@@ -270,13 +319,30 @@ class MainWindow(QWidget):
         header.addWidget(self._title)
         header.addSpacing(4)
         header.addWidget(self.badge)
+        header.addSpacing(12)
+        header.addWidget(self.nav_main)
+        header.addWidget(self.nav_settings)
+        header.addSpacing(4)
+        header.addWidget(self.update_pill)
         header.addStretch(1)
         header.addWidget(self.btn_min)
         header.addWidget(self.btn_close)
         root.addLayout(header)
         root.addSpacing(10)
 
-        # ── 第一行：当前模式 + CPU / GPU 仪表 ──
+        # ── 页面容器（控制台 / 设置）──
+        self.stack = QStackedWidget()
+        self.stack.setStyleSheet("QStackedWidget { background: transparent; border: none; }")
+        root.addWidget(self.stack, 1)
+
+        # ── 控制台页 ──
+        self.page_main = QWidget()
+        self.page_main.setStyleSheet("background: transparent;")
+        main = QVBoxLayout(self.page_main)
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(0)
+
+        # 第一行：当前模式 + CPU / GPU 仪表
         hero_row = QHBoxLayout()
         hero_row.setSpacing(16)
         self.hero = HeroCard()
@@ -285,10 +351,10 @@ class MainWindow(QWidget):
         hero_row.addWidget(self.hero, 1)
         hero_row.addWidget(self.cpu_card)
         hero_row.addWidget(self.gpu_card)
-        root.addLayout(hero_row)
-        root.addSpacing(14)
+        main.addLayout(hero_row)
+        main.addSpacing(14)
 
-        # ── 模式选择 ──
+        # 模式选择
         sec = QHBoxLayout()
         sec.setSpacing(8)
         lbl_sec = QLabel("性能模式")
@@ -300,8 +366,8 @@ class MainWindow(QWidget):
         sec.addWidget(lbl_sec)
         sec.addStretch(1)
         sec.addWidget(lbl_tip)
-        root.addLayout(sec)
-        root.addSpacing(8)
+        main.addLayout(sec)
+        main.addSpacing(8)
 
         cards_row = QHBoxLayout()
         cards_row.setSpacing(16)
@@ -311,22 +377,22 @@ class MainWindow(QWidget):
             card.clicked.connect(self._on_card_clicked)
             self.mode_cards[key] = card
             cards_row.addWidget(card, 1)
-        root.addLayout(cards_row)
-        root.addSpacing(14)
+        main.addLayout(cards_row)
+        main.addSpacing(14)
 
-        # ── 风扇面板 ──
+        # 风扇面板
         self.fan_panel = FanPanel()
         self.fan_panel.slider_gpu.set_value(self._gpu_fan)
         self.fan_panel.slider_cpu.set_value(self._cpu_fan)
-        root.addWidget(self.fan_panel)
-        root.addSpacing(10)
+        main.addWidget(self.fan_panel)
+        main.addSpacing(10)
 
-        # ── 显示输出（独显直连 / 混合输出） ──
+        # 显卡直连（只读状态 + 条件显示切换开关）
         self.display_panel = DisplayPanel()
-        root.addWidget(self.display_panel)
-        root.addSpacing(10)
+        main.addWidget(self.display_panel)
+        main.addSpacing(10)
 
-        # ── 底部开关 ──
+        # 底部开关
         footer = QHBoxLayout()
         footer.setSpacing(22)
         self.sw_hotkey = PillSwitch(
@@ -350,12 +416,80 @@ class MainWindow(QWidget):
         footer.addWidget(self.sw_autostart)
         footer.addStretch(1)
         footer.addWidget(self.btn_quit)
-        root.addLayout(footer)
+        main.addLayout(footer)
+
+        self.stack.addWidget(self.page_main)
+
+        # ── 设置页 ──
+        self.page_settings = self._build_settings_page()
+        self.stack.addWidget(self.page_settings)
+        self.stack.setCurrentIndex(0)
 
         self._fan_timer = QTimer(self)
         self._fan_timer.setSingleShot(True)
         self._fan_timer.setInterval(140)
         self._fan_timer.timeout.connect(self._emit_fans)
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 2, 0, 0)
+        v.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        lbl_title = QLabel("设置")
+        lbl_title.setFont(font(18, 600))
+        lbl_title.setStyleSheet("color: #F0F5FB;")
+        lbl_sub = QLabel("软件更新与版本信息")
+        lbl_sub.setFont(font(12))
+        lbl_sub.setStyleSheet(f"color: {TEXT3};")
+        head.addWidget(lbl_title)
+        head.addSpacing(4)
+        head.addWidget(lbl_sub, 0, Qt.AlignmentFlag.AlignBottom)
+        head.addStretch(1)
+        lbl_ver = QLabel(f"v{updater.APP_VERSION}")
+        lbl_ver.setFont(font(12, 600, numeric=True))
+        lbl_ver.setStyleSheet("color: #B9A8FF;")
+        head.addWidget(lbl_ver)
+        v.addLayout(head)
+        v.addSpacing(14)
+
+        self.update_card = UpdateCard()
+        self.update_card.set_version(updater.APP_VERSION, updater.APP_VERSION_DATE)
+        v.addWidget(self.update_card)
+        v.addSpacing(12)
+
+        self.changelog_card = EntryCard(
+            "history",
+            "更新记录",
+            "查看各版本的新增内容与修复记录（v1.0.0 → v"
+            f"{updater.APP_VERSION}）",
+            accent=("#8F7BFF", "#5EC8FF"),
+        )
+        v.addWidget(self.changelog_card)
+        v.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        repo = QLabel(f"更新来源：GitHub Releases · {updater.GITHUB_REPO}")
+        repo.setFont(font(11))
+        repo.setStyleSheet(f"color: {TEXT3};")
+        self.btn_repo = TextLink("打开发布页面 →", color="#8C9DB5", hover="#C9BBFF")
+        foot.addWidget(repo)
+        foot.addStretch(1)
+        foot.addWidget(self.btn_repo)
+        v.addLayout(foot)
+        return page
+
+    def _switch_page(self, name: str) -> None:
+        idx = 1 if name == "settings" else 0
+        self.stack.setCurrentIndex(idx)
+        self.nav_main.setChecked(idx == 0)
+        self.nav_settings.setChecked(idx == 1)
+        if idx == 1:
+            self._refresh_settings_ui()
 
     def _bind_signals(self) -> None:
         self.sw_hotkey.toggled.connect(self._on_hotkey_toggled)
@@ -369,6 +503,18 @@ class MainWindow(QWidget):
         self.fan_panel.slider_gpu.committed.connect(self._on_slider_committed)
         self.fan_panel.slider_cpu.committed.connect(self._on_slider_committed)
         self.sig_autostart_result.connect(self._on_autostart_result)
+        # 导航与设置页
+        self.nav_main.clicked.connect(lambda: self._switch_page("main"))
+        self.nav_settings.clicked.connect(lambda: self._switch_page("settings"))
+        self.update_pill.clicked.connect(self._on_update_pill_clicked)
+        self.changelog_card.clicked.connect(self._show_changelog)
+        self.btn_repo.clicked.connect(self._open_releases_page)
+        self.update_card.check_requested.connect(self._manual_check_update)
+        self.update_card.update_requested.connect(self._start_update_download)
+        self.update_card.skip_requested.connect(self._dismiss_update)
+        self.sig_update_result.connect(self._on_update_result)
+        self.sig_update_progress.connect(self._on_update_progress)
+        self.sig_update_download_done.connect(self._on_update_download_done)
 
     # ────────────────────────────── 托盘 ──────────────────────────────
     def _build_tray(self) -> None:
@@ -395,6 +541,7 @@ class MainWindow(QWidget):
         self.tray.setIcon(QIcon(tray_pixmap(None, None, self._mode)))
         self.tray.setToolTip(APP_NAME)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
 
     def _refresh_tray(self) -> None:
@@ -420,6 +567,11 @@ class MainWindow(QWidget):
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
             self.bring_to_front()
+
+    def _on_tray_message_clicked(self) -> None:
+        self.bring_to_front()
+        if self._update_info is not None:
+            self._switch_page("settings")
 
     def _on_tray_mode(self, key: str) -> None:
         self.bring_to_front()
@@ -484,7 +636,10 @@ class MainWindow(QWidget):
             self.sw_failsafe.setEnabled(False)
             self._display_state = {}
             self.display_panel.set_state(
-                None, "未连接", "硬件接口未就绪，无法读取显示输出", can_switch=False
+                None,
+                "读不到",
+                "硬件接口未就绪，无法读取显卡直连状态",
+                can_switch=False,
             )
             self._refresh_hint()
             self._notify("G15 性能中心", "未能连接硬件散热接口，请查看程序日志。")
@@ -780,15 +935,13 @@ class MainWindow(QWidget):
 
     def _refresh_display_ui(self) -> None:
         state = self._display_state or {}
+        # describe_state 只会返回「已直连 / 混合 / 读不到」之一
         name, hint = describe_state(state)
         effective = state.get("effective")
-        can = (
-            (self._ready or self._preview)
-            and not self._display_busy
-            and effective in ("dgpu", "hybrid")
-        )
+        known = effective in ("dgpu", "hybrid") and name in ("已直连", "混合")
+        can = (self._ready or self._preview) and not self._display_busy and known
         self.display_panel.set_state(
-            effective if effective in ("dgpu", "hybrid") else None,
+            effective if known else None,
             name,
             hint,
             can_switch=can,
@@ -943,6 +1096,373 @@ class MainWindow(QWidget):
 
         threading.Thread(target=work, name="OpenNvSettings", daemon=True).start()
 
+    # ────────────────────────────── 设置 / 更新 ──────────────────────────────
+    def _set_update_status(self, kind: str, text: str) -> None:
+        self._update_status_kind = kind
+        self._update_status_text = text
+
+    def _refresh_settings_ui(self) -> None:
+        card = getattr(self, "update_card", None)
+        if card is None:
+            return
+        card.set_checking(self._update_checking)
+        text = self._update_status_text
+        if self._update_checked_at and self._update_status_kind in ("ok", "available", "idle"):
+            try:
+                when = time.strftime("%m-%d %H:%M", time.localtime(self._update_checked_at))
+            except Exception:
+                when = ""
+            if when and when not in text:
+                text = f"{text}  ·  上次检查 {when}"
+        card.set_status(self._update_status_kind, text)
+
+        info = self._update_info
+        pill = getattr(self, "update_pill", None)
+        if pill is not None:
+            if info is None or self._update_downloading:
+                pill.setVisible(False)
+            elif self._update_downloaded:
+                pill.set_text("新版本已就绪")
+                pill.setVisible(True)
+            else:
+                ver = str(info.get("version") or "")
+                if ver and ver == self._update_skipped:
+                    pill.setVisible(False)
+                else:
+                    pill.set_text(f"发现新版本 v{ver}")
+                    pill.setVisible(True)
+
+        if info is None:
+            card.hide_update()
+            return
+        if self._update_downloading:
+            card.show_update(info)
+            card.set_downloading(True, self._update_progress, self._update_progress_text)
+        elif self._update_downloaded:
+            card.show_update(info)
+            card.set_downloaded()
+        else:
+            card.show_update(info)
+
+    @Slot()
+    def _auto_check_update(self) -> None:
+        if self._preview or self._update_checking or self._update_downloading:
+            return
+        self._run_update_check(manual=False)
+
+    @Slot()
+    def _manual_check_update(self) -> None:
+        if self._update_checking:
+            return
+        if self._preview:
+            self._update_checked_at = time.time()
+            self._set_update_status("ok", f"已是最新版本（v{updater.APP_VERSION}，离线预览）")
+            self._refresh_settings_ui()
+            return
+        self._run_update_check(manual=True)
+
+    def _run_update_check(self, manual: bool) -> None:
+        self._update_checking = True
+        self._set_update_status("checking", "正在检查更新…")
+        self._refresh_settings_ui()
+
+        def work() -> None:
+            try:
+                info = updater.check_latest()
+                self.sig_update_result.emit(True, info, "", manual)
+            except updater.UpdateError as exc:
+                try:
+                    self.sig_update_result.emit(False, None, str(exc), manual)
+                except RuntimeError:
+                    pass
+            except Exception as exc:
+                log.exception("检查更新异常")
+                try:
+                    self.sig_update_result.emit(False, None, f"检查更新失败：{exc}", manual)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=work, name="UpdateCheck", daemon=True).start()
+
+    @Slot(bool, object, str, bool)
+    def _on_update_result(self, ok: bool, info, error: str, manual: bool) -> None:
+        self._update_checking = False
+        self._update_checked_at = time.time()
+        try:
+            self._settings.setValue("update_checked_at", int(self._update_checked_at))
+            self._settings.sync()
+        except Exception:
+            pass
+        if not ok:
+            self._update_error = str(error or "")
+            self._set_update_status("error", f"检查失败：{error}")
+            self._refresh_settings_ui()
+            if manual:
+                self._notify("检查更新", f"检查更新失败：{str(error)[:80]}")
+            return
+
+        self._update_error = ""
+        if info is None:
+            self._update_info = None
+            self._update_downloaded = False
+            self._set_update_status(
+                "idle", f"尚未发布新版本（当前 v{updater.APP_VERSION}）"
+            )
+            self._refresh_settings_ui()
+            if manual:
+                self._notify("检查更新", "开发者尚未发布新版本，当前已是最新。")
+            return
+
+        ver = str(info.get("version") or "")
+        if updater.is_newer(ver, updater.APP_VERSION):
+            self._update_info = dict(info)
+            self._update_downloaded = False
+            log.info("发现新版本 v%s（当前 v%s）", ver, updater.APP_VERSION)
+            self._set_update_status(
+                "available", f"发现新版本 v{ver}（当前 v{updater.APP_VERSION}）"
+            )
+            self._refresh_settings_ui()
+            if manual:
+                self._prompt_update(info)
+            else:
+                if ver == self._update_skipped:
+                    log.info("已暂缓新版本 v%s 的自动提示", ver)
+                    return
+                if ver != self._update_notified:
+                    self._update_notified = ver
+                    try:
+                        self._settings.setValue("update_notified", ver)
+                        self._settings.sync()
+                    except Exception:
+                        pass
+                    self._notify(
+                        "发现新版本",
+                        f"v{ver} 已发布，点击查看更新内容。",
+                        4200,
+                    )
+                if self.isVisible() and not self._quitting:
+                    self._prompt_update(info)
+        else:
+            self._update_info = None
+            self._update_downloaded = False
+            self._set_update_status("ok", f"已是最新版本（v{updater.APP_VERSION}）")
+            self._refresh_settings_ui()
+            if manual:
+                self._notify("检查更新", f"当前已是最新版本 v{updater.APP_VERSION}")
+
+    def _prompt_update(self, info: dict) -> None:
+        if self._preview:
+            return
+        ver = str(info.get("version") or "")
+        notes = str(info.get("notes") or "").strip()
+        if len(notes) > 460:
+            notes = notes[:460].rstrip() + "……"
+        date = str(info.get("published_at") or "")
+        head = f"当前版本 v{updater.APP_VERSION}，最新版本 v{ver}"
+        if date:
+            head += f"（{date} 发布）"
+        body = (
+            f"{head}。\n\n"
+            f"{notes or '本次更新包含问题修复与体验改进，建议更新到最新版本。'}\n\n"
+            "是否现在更新？"
+        )
+        if info.get("exe_url"):
+            buttons = [("later", "暂不更新", False), ("update", "立即更新", True)]
+            accent = "#8F7BFF"
+        else:
+            buttons = [("later", "暂不更新", False), ("page", "打开发布页面", True)]
+            accent = "#4E9EFF"
+        dlg = self._make_dialog("发现新版本", body, buttons, accent=accent)
+        choice = dlg.exec_choice()
+        if choice == "update":
+            self._switch_page("settings")
+            self._start_update_download()
+        elif choice == "page":
+            self._open_release_page(info)
+        elif choice == "later":
+            self._dismiss_update()
+
+    @Slot()
+    def _dismiss_update(self) -> None:
+        info = self._update_info or {}
+        ver = str(info.get("version") or "")
+        if ver:
+            self._update_skipped = ver
+            try:
+                self._settings.setValue("update_skipped", ver)
+                self._settings.sync()
+            except Exception:
+                pass
+        if self._update_downloaded:
+            self._set_update_status("available", f"新版本 v{ver} 已下载，可随时重启安装")
+        elif ver:
+            self._set_update_status("available", f"已暂缓更新到 v{ver}，可随时在设置中更新")
+        self._refresh_settings_ui()
+
+    @Slot()
+    def _on_update_pill_clicked(self) -> None:
+        self._switch_page("settings")
+
+    @Slot()
+    def _start_update_download(self) -> None:
+        info = self._update_info
+        if info is None or self._update_downloading:
+            return
+        if self._update_downloaded and self._update_download_path:
+            self._install_update()
+            return
+        if not info.get("exe_url") or not updater.is_frozen():
+            # 没有安装包资源（仅标签）或源码运行：改为打开发布页面下载
+            self._open_release_page(info)
+            return
+        if self._preview:
+            return
+        self._update_downloading = True
+        self._update_downloaded = False
+        self._update_download_path = ""
+        self._update_progress = 0.0
+        self._update_progress_text = "准备下载…"
+        self._set_update_status("downloading", f"正在下载 v{info.get('version')}…")
+        self._refresh_settings_ui()
+
+        def work() -> None:
+            try:
+                def cb(done: int, total: int, pct: float) -> None:
+                    if total:
+                        text = f"正在下载 {done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                    else:
+                        text = f"已下载 {done / 1048576:.1f} MB"
+                    try:
+                        self.sig_update_progress.emit(float(pct), text)
+                    except RuntimeError:
+                        pass
+
+                path = updater.download_update(info, progress=cb)
+                try:
+                    self.sig_update_download_done.emit(True, path, "")
+                except RuntimeError:
+                    pass
+            except updater.UpdateError as exc:
+                try:
+                    self.sig_update_download_done.emit(False, "", str(exc))
+                except RuntimeError:
+                    pass
+            except Exception as exc:
+                log.exception("下载更新异常")
+                try:
+                    self.sig_update_download_done.emit(False, "", f"下载失败：{exc}")
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=work, name="UpdateDownload", daemon=True).start()
+
+    @Slot(float, str)
+    def _on_update_progress(self, pct: float, text: str) -> None:
+        self._update_progress = float(pct)
+        self._update_progress_text = str(text or "")
+        if self._update_downloading:
+            self.update_card.set_downloading(True, self._update_progress, self._update_progress_text)
+
+    @Slot(bool, str, str)
+    def _on_update_download_done(self, ok: bool, path: str, error: str) -> None:
+        self._update_downloading = False
+        ver = str((self._update_info or {}).get("version") or "")
+        if not ok:
+            self._update_downloaded = False
+            self._update_download_path = ""
+            self._set_update_status("error", f"下载失败：{error}")
+            self._refresh_settings_ui()
+            self.update_card.set_download_failed()
+            self._notify("更新失败", f"下载新版本失败：{str(error)[:80]}")
+            dlg = self._make_dialog(
+                "下载失败",
+                f"未能下载新版本 v{ver}：\n\n{error}\n\n可稍后重试，或打开发布页面手动下载。",
+                [("ok", "知道了", True)],
+                accent="#FF6A3D",
+            )
+            dlg.exec_choice()
+            return
+        self._update_download_path = path
+        self._update_downloaded = True
+        self._set_update_status("downloaded", f"v{ver} 已下载完成，等待安装")
+        self._refresh_settings_ui()
+        dlg = self._make_dialog(
+            "更新已下载",
+            f"新版本 v{ver} 已下载完成。\n\n"
+            "点击「立即重启并更新」后程序会关闭，自动替换为新版本并重新启动；"
+            "正在编辑的内容请先保存。",
+            [("later", "稍后安装", False), ("install", "立即重启并更新", True)],
+            accent="#8F7BFF",
+        )
+        if dlg.exec_choice() == "install":
+            self._install_update()
+
+    def _install_update(self) -> None:
+        if self._preview:
+            return
+        path = self._update_download_path
+        ver = str((self._update_info or {}).get("version") or "")
+        if not path or not os.path.isfile(path):
+            self._update_downloaded = False
+            self._set_update_status("error", "更新文件不存在，请重新下载")
+            self._refresh_settings_ui()
+            return
+        ok, msg = updater.launch_update(path)
+        if not ok:
+            log.error("启动更新失败: %s", msg)
+            self._set_update_status("error", f"无法自动安装：{msg}")
+            self._refresh_settings_ui()
+            dlg = self._make_dialog(
+                "无法自动更新",
+                f"未能自动替换程序文件：{msg}\n\n"
+                "请点「打开发布页面」手动下载新版本并覆盖当前程序。",
+                [("ok", "知道了", True), ("page", "打开发布页面", True)],
+                accent="#FF6A3D",
+            )
+            if dlg.exec_choice() == "page":
+                self._open_release_page(self._update_info or {})
+            return
+        log.info("开始自动更新：替换为 v%s（%s）", ver, path)
+        self._notify("正在更新", "程序将关闭，随后自动替换为新版本并重新启动。", 2600)
+        QTimer.singleShot(300, self.quit_app)
+
+    def _make_changelog_dialog(self) -> ChangelogDialog:
+        dlg = ChangelogDialog(self, updater.changelog_entries(), updater.APP_VERSION)
+        dlg.layout().activate()
+        dlg.adjustSize()
+        geo = self.frameGeometry()
+        dlg.move(
+            geo.center().x() - dlg.width() // 2,
+            geo.center().y() - dlg.height() // 2,
+        )
+        return dlg
+
+    def _show_changelog(self) -> None:
+        self._make_changelog_dialog().exec()
+
+    def _open_releases_page(self) -> None:
+        if self._preview:
+            return
+        self._open_url(updater.RELEASES_PAGE)
+
+    def _open_release_page(self, info: dict | None) -> None:
+        if self._preview:
+            return
+        url = str((info or {}).get("page_url") or updater.RELEASES_PAGE)
+        self._open_url(url)
+
+    def _open_url(self, url: str) -> None:
+        def work() -> None:
+            try:
+                os.startfile(url)  # noqa: S606
+            except Exception:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    log.exception("打开链接失败: %s", url)
+
+        threading.Thread(target=work, name="OpenUrl", daemon=True).start()
+
     # ────────────────────────────── 窗口行为 ──────────────────────────────
     def show_main(self) -> None:
         self.show()
@@ -1069,3 +1589,51 @@ class MainWindow(QWidget):
         """仅用于离线截图：直接设置显示输出状态。"""
         self._display_state = dict(state or {})
         self._refresh_display_ui()
+
+    def preview_switch_page(self, name: str) -> None:
+        self._switch_page(name)
+
+    def preview_update_ok(self) -> None:
+        self._update_checking = False
+        self._update_downloading = False
+        self._update_info = None
+        self._update_downloaded = False
+        self._update_checked_at = time.time()
+        self._set_update_status("ok", f"已是最新版本（v{updater.APP_VERSION}）")
+        self._refresh_settings_ui()
+
+    def preview_update_available(self, info: dict | None = None) -> None:
+        self._update_checking = False
+        self._update_downloading = False
+        self._update_downloaded = False
+        self._update_info = dict(
+            info
+            or {
+                "version": "1.4.0",
+                "title": "v1.4.0",
+                "published_at": "2026-12-30",
+                "notes": (
+                    "· 新增游戏模式：启动指定游戏时自动切换到独显直连\n"
+                    "· 优化自定义风扇曲线，可保存多套预设\n"
+                    "· 修复部分机型温度读取偶发失败的问题"
+                ),
+                "page_url": updater.RELEASES_PAGE,
+                "exe_url": "https://example.com/G15PerformanceCenter.exe",
+                "exe_name": "G15性能中心.exe",
+                "exe_size": 44 * 1024 * 1024,
+            }
+        )
+        self._update_checked_at = time.time()
+        self._set_update_status("available", "发现新版本 v1.4.0（当前 v1.3.0）")
+        self._refresh_settings_ui()
+
+    def preview_update_downloading(self, pct: float = 0.42, text: str = "") -> None:
+        if self._update_info is None:
+            return
+        self._update_downloading = True
+        self._update_progress = float(pct)
+        self._update_progress_text = text or "正在下载 18.5 / 44.0 MB"
+        self._set_update_status(
+            "downloading", f"正在下载 v{self._update_info.get('version')}…"
+        )
+        self._refresh_settings_ui()

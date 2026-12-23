@@ -37,6 +37,30 @@ log = logging.getLogger(__name__)
 BIOS_NS = r"root\dcim\sysman\biosattributes"
 ATTR_HYBRID = "HybridGraphics"
 
+# 状态标签：界面只会显示这三种结果之一
+STATUS_DGPU = "已直连"
+STATUS_HYBRID = "混合"
+STATUS_UNKNOWN = "读不到"
+STATUS_LABELS = (STATUS_DGPU, STATUS_HYBRID, STATUS_UNKNOWN)
+
+# 机型档案：不同机型按具体型号选用对应的识别方式（BIOS 属性名 / 是否支持 NVIDIA DDS 热切换）。
+# 未列出的机型使用通用档案（仍按 HybridGraphics 属性 + 核显状态识别，读不到则返回「读不到」）。
+MODEL_PROFILES = (
+    (
+        re.compile(r"G15\s*55(?:0[05]|1[015]|2[015]|30)", re.I),
+        {"name": "Dell G15 系列", "bios_attr": "HybridGraphics", "dds": True},
+    ),
+    (
+        re.compile(r"G16\s*76(?:1[05]|2[05]|30)", re.I),
+        {"name": "Dell G16 系列", "bios_attr": "HybridGraphics", "dds": True},
+    ),
+    (
+        re.compile(r"Alienware\s*(?:m1[5-8]|x1[4-7])", re.I),
+        {"name": "Alienware 系列", "bios_attr": "HybridGraphics", "dds": True},
+    ),
+)
+DEFAULT_PROFILE = {"name": "通用戴尔机型", "bios_attr": "HybridGraphics", "dds": None}
+
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 # NvCplApi 常量
@@ -307,9 +331,20 @@ def set_dds(target: str) -> tuple[bool, str]:
         sess.close()
 
 
+# ────────────────────────── 机型识别 ──────────────────────────
+def profile_for_model(model: str) -> dict:
+    """根据机型字符串（如 ``Dell Inc. G15 5520``）返回识别档案。"""
+    text = str(model or "").strip()
+    for pattern, profile in MODEL_PROFILES:
+        if pattern.search(text):
+            return dict(profile)
+    return dict(DEFAULT_PROFILE)
+
+
 # ────────────────────────── 戴尔 BIOS 属性 ──────────────────────────
-def read_bios_hybrid() -> tuple[str | None, str]:
-    """读取 HybridGraphics 属性当前值，返回 ("Enabled"|"Disabled"|None, 错误信息)。"""
+def read_bios_hybrid(attr: str = ATTR_HYBRID) -> tuple[str | None, str]:
+    """读取 BIOS 属性（默认 HybridGraphics）当前值，返回 ("Enabled"|"Disabled"|None, 错误信息)。"""
+    attr = str(attr or ATTR_HYBRID).replace("'", "")
     try:
         import pythoncom
         import win32com.client
@@ -321,13 +356,13 @@ def read_bios_hybrid() -> tuple[str | None, str]:
         locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
         service = locator.ConnectServer(".", BIOS_NS)
         result = service.ExecQuery(
-            f"SELECT * FROM EnumerationAttribute WHERE AttributeName='{ATTR_HYBRID}'"
+            f"SELECT * FROM EnumerationAttribute WHERE AttributeName='{attr}'"
         )
         for item in result:
             value = str(item.CurrentValue or "").strip()
             if value:
                 return value, ""
-        return None, "未找到 HybridGraphics 属性"
+        return None, f"未找到 {attr} 属性"
     except Exception as exc:
         return None, str(exc)
 
@@ -340,9 +375,10 @@ def _parse_status_line(text: str) -> tuple[int | None, str]:
     return status, error
 
 
-def set_bios_hybrid(enabled: bool) -> tuple[bool, str]:
+def set_bios_hybrid(enabled: bool, attr: str = ATTR_HYBRID) -> tuple[bool, str]:
     """通过 BIOSAttributeInterface.SetAttribute 修改 HybridGraphics（需重启生效）。"""
     value = "Enabled" if enabled else "Disabled"
+    attr = str(attr or ATTR_HYBRID).replace("'", "")
     script = (
         "$ErrorActionPreference='Stop';"
         "try{"
@@ -350,7 +386,7 @@ def set_bios_hybrid(enabled: bool) -> tuple[bool, str]:
         "-ClassName 'BIOSAttributeInterface' -ErrorAction Stop)[0];"
         "if($null -eq $iface){Write-Output 'ERROR=BIOSAttributeInterface not found';exit 0};"
         f"$r=Invoke-CimMethod -InputObject $iface -MethodName SetAttribute -Arguments "
-        f"@{{AttributeName='{ATTR_HYBRID}';AttributeValue='{value}';"
+        f"@{{AttributeName='{attr}';AttributeValue='{value}';"
         "SecType=[uint32]0;SecHndCount=[uint32]0;SecHandle=[byte[]]@()};"
         "Write-Output ('STATUS='+$r.Status)"
         "}catch{Write-Output ('ERROR='+$_.Exception.Message)}"
@@ -366,10 +402,10 @@ def set_bios_hybrid(enabled: bool) -> tuple[bool, str]:
     if status != 0:
         return False, _BIOS_STATUS.get(status, f"BIOS 返回状态 {status}")
     # 回读确认
-    value_now, err = read_bios_hybrid()
+    value_now, err = read_bios_hybrid(attr)
     if value_now is not None and value_now.lower() != value.lower():
         return False, f"BIOS 未接受新值（仍为 {value_now}）"
-    log.info("BIOS HybridGraphics 已设置为 %s", value)
+    log.info("BIOS %s 已设置为 %s", attr, value)
     return True, ""
 
 
@@ -379,21 +415,25 @@ class DisplayManager:
 
     def __init__(self) -> None:
         self._cim = None
+        self._model: str | None = None
         self._lock = threading.Lock()
+
+    def _connect(self):
+        import pythoncom
+        import wmi
+
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        if self._cim is None:
+            self._cim = wmi.WMI(find_classes=False)
+        return self._cim
 
     def _igpu_active(self) -> bool | None:
         """Windows 中 Intel 核显是否处于正常工作状态。"""
         try:
-            import pythoncom
-            import wmi
-
-            try:
-                pythoncom.CoInitialize()
-            except Exception:
-                pass
-            if self._cim is None:
-                self._cim = wmi.WMI(find_classes=False)
-            controllers = self._cim.Win32_VideoController()
+            controllers = self._connect().Win32_VideoController()
         except Exception:
             self._cim = None
             return None
@@ -407,14 +447,39 @@ class DisplayManager:
                     return True
         return False if found else None
 
+    def _read_model(self) -> str:
+        """读取本机型号（例如 ``Dell Inc. G15 5520``），用于按机型选择识别方式。"""
+        if self._model is not None:
+            return self._model
+        model = ""
+        try:
+            for cs in self._connect().Win32_ComputerSystem():
+                vendor = str(getattr(cs, "Manufacturer", "") or "").strip()
+                name = str(getattr(cs, "Model", "") or "").strip()
+                model = f"{vendor} {name}".strip()
+                break
+        except Exception:
+            self._cim = None
+            model = ""
+        self._model = model
+        return model
+
     def read_state(self) -> dict:
-        """读取并综合显示输出状态（只读，不修改任何设置）。"""
+        """只读方式读取显示输出状态；不会修改任何 BIOS 或驱动设置。"""
         with self._lock:
-            bios, bios_err = read_bios_hybrid()
-            dds, dds_err = read_dds()
+            model = self._read_model()
+            profile = profile_for_model(model)
+            attr = str(profile.get("bios_attr") or ATTR_HYBRID)
+            dds_allowed = profile.get("dds")
+
+            bios, bios_err = read_bios_hybrid(attr)
+            if dds_allowed is False:
+                dds, dds_err = None, "当前机型档案不支持 NVIDIA 动态显示切换"
+            else:
+                dds, dds_err = read_dds()
             igpu = self._igpu_active()
 
-            supported = bool(dds and dds.get("supported"))
+            supported = bool(dds and dds.get("supported")) and dds_allowed is not False
             effective = "unknown"
             source = "none"
             hot = False
@@ -426,19 +491,19 @@ class DisplayManager:
                     effective, source, hot, pending = "hybrid", "bios", False, "dgpu"
                 else:
                     effective, source, hot = "dgpu", "bios", False
-            elif supported and dds is not None and (
-                dds.get("auto") or dds.get("mux") in (1, 2)
-            ):
-                mux = int(dds.get("mux", 0))
-                auto = bool(dds.get("auto"))
-                if auto:
-                    effective, source, hot = "hybrid", "dds", True
-                elif mux == 2:
-                    effective, source, hot = "dgpu", "dds", True
-                else:
-                    effective, source, hot = "hybrid", "dds", True
             elif bios == "Enabled":
-                if igpu is True:
+                if supported and dds is not None and (
+                    dds.get("auto") or dds.get("mux") in (1, 2)
+                ):
+                    mux = int(dds.get("mux", 0))
+                    auto = bool(dds.get("auto"))
+                    if auto:
+                        effective, source, hot = "hybrid", "dds", True
+                    elif mux == 2:
+                        effective, source, hot = "dgpu", "dds", True
+                    else:
+                        effective, source, hot = "hybrid", "dds", True
+                elif igpu is True:
                     effective, source, hot = "hybrid", "bios", False
                 elif igpu is False:
                     # BIOS 已保存为混合输出，但尚未重启：目前仍是独显输出
@@ -446,7 +511,7 @@ class DisplayManager:
                 else:
                     effective, source, hot = "unknown", "bios", False
             else:
-                # 读不到 BIOS 属性（例如非管理员）：按核显状态推断，仅用于展示
+                # 读不到 BIOS 属性（例如非管理员）：按核显状态推断，仅用于只读展示
                 if igpu is True:
                     effective, source, hot = "hybrid", "os", False
                 elif igpu is False:
@@ -455,6 +520,9 @@ class DisplayManager:
                     effective, source, hot = "unknown", "os", False
 
             return {
+                "model": model,
+                "profile": profile.get("name", ""),
+                "attr": attr,
                 "bios": bios,
                 "bios_error": bios_err,
                 "dds": dds,
@@ -468,9 +536,12 @@ class DisplayManager:
             }
 
     # ---- 切换 ----
-    def set_bios_hybrid(self, enabled: bool) -> tuple[bool, str]:
+    def set_bios_hybrid(self, enabled: bool, attr: str | None = None) -> tuple[bool, str]:
         with self._lock:
-            return set_bios_hybrid(enabled)
+            if attr is None:
+                profile = profile_for_model(self._read_model())
+                attr = str(profile.get("bios_attr") or ATTR_HYBRID)
+            return set_bios_hybrid(enabled, attr)
 
     def set_dds(self, target: str) -> tuple[bool, str]:
         with self._lock:
@@ -478,7 +549,13 @@ class DisplayManager:
 
 
 def describe_state(state: dict) -> tuple[str, str]:
-    """把状态字典转换成 (模式名, 说明文案)。"""
+    """把状态字典转换成 (只读状态标签, 说明文案)。
+
+    标签只会是 STATUS_LABELS 之一：``已直连`` / ``混合`` / ``读不到``；
+    绝不返回“未开启 / 未知 / 未连接”等其他字样。
+    """
+    if not state:
+        return STATUS_UNKNOWN, "正在读取显卡直连状态…"
     eff = state.get("effective")
     pending = state.get("pending")
     source = state.get("source")
@@ -487,25 +564,29 @@ def describe_state(state: dict) -> tuple[str, str]:
 
     if eff == "dgpu":
         if pending == "hybrid":
-            return "独显直连", "已切换为混合输出 · 重启电脑后生效"
+            return STATUS_DGPU, "已改为混合 · 重启电脑后生效"
         if source == "bios":
-            return "独显直连", "BIOS 已锁定独显输出 · 切换为混合输出需重启"
+            return STATUS_DGPU, "BIOS 锁定独显输出 · 内屏由独立显卡直接驱动"
         if source == "dds" and hot:
-            return "独显直连", "仅由 NVIDIA 显卡输出 · 可随时切换，无需重启"
-        return "独显直连", "内屏由独立显卡直接输出"
+            return STATUS_DGPU, "仅使用 NVIDIA 显卡输出 · 可免重启切换"
+        if source == "os":
+            return STATUS_DGPU, "未检测到核显输出 · 内屏由独立显卡直接驱动"
+        return STATUS_DGPU, "内屏由独立显卡直接输出"
+
     if eff == "hybrid":
         if pending == "dgpu":
-            return "混合输出", "已切换为独显直连 · 重启电脑后生效"
+            return STATUS_HYBRID, "已改为独显直连 · 重启电脑后生效"
         if source == "dds" and hot:
             if dds.get("auto"):
-                return "混合输出", "自动选择显卡 · 按程序负载在核显与独显间切换"
-            return "混合输出", "Optimus 模式 · 独显负责渲染，核显负责输出"
+                return STATUS_HYBRID, "自动选择显卡 · 按程序负载在核显与独显间切换"
+            return STATUS_HYBRID, "Optimus 模式 · 独显负责渲染，核显负责输出"
         if source == "bios":
-            return "混合输出", "核显负责输出 · 切换为独显直连需重启"
-        return "混合输出", "核显与独显协同输出"
-    if not state:
-        return "读取中…", "正在读取显示输出状态"
-    return "未知", "未能读取显示输出状态"
+            return STATUS_HYBRID, "核显负责输出 · 可切换为独显直连"
+        if source == "os":
+            return STATUS_HYBRID, "核显与独显协同输出"
+        return STATUS_HYBRID, "核显与独显协同输出"
+
+    return STATUS_UNKNOWN, "未能识别当前显卡直连状态（可能需要管理员权限或机型不支持）"
 
 
 def open_nvidia_settings() -> tuple[bool, str]:

@@ -110,6 +110,73 @@ def paint_display_glyph(p: QPainter, rect: QRectF, color: QColor, bg: QColor) ->
     p.restore()
 
 
+def paint_update_glyph(p: QPainter, rect: QRectF, color: QColor, bg: QColor) -> None:
+    """向下箭头 + 托盘：表示“下载 / 检查更新”。"""
+    _scaled(p, rect)
+    pen = QPen(color, 1.9)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(12.0, 4.2), QPointF(12.0, 13.4))
+    path = QPainterPath()
+    path.moveTo(8.3, 9.8)
+    path.lineTo(12.0, 13.6)
+    path.lineTo(15.7, 9.8)
+    p.drawPath(path)
+    tray = QPainterPath()
+    tray.moveTo(4.8, 16.2)
+    tray.lineTo(4.8, 19.2)
+    tray.lineTo(19.2, 19.2)
+    tray.lineTo(19.2, 16.2)
+    p.drawPath(tray)
+    p.restore()
+
+
+def paint_history_glyph(p: QPainter, rect: QRectF, color: QColor, bg: QColor) -> None:
+    """逆时针圆弧箭头 + 时钟指针：表示“更新记录 / 历史”。"""
+    _scaled(p, rect)
+    pen = QPen(color, 1.9)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawArc(QRectF(4.2, 4.2, 15.6, 15.6), 55 * 16, 285 * 16)
+    # 圆弧起点箭头
+    path = QPainterPath()
+    path.moveTo(15.9, 3.4)
+    path.lineTo(16.9, 7.4)
+    path.lineTo(13.0, 7.0)
+    p.drawPath(path)
+    # 指针
+    p.drawLine(QPointF(12.0, 8.2), QPointF(12.0, 12.2))
+    p.drawLine(QPointF(12.0, 12.2), QPointF(15.2, 13.8))
+    p.restore()
+
+
+def paint_gear_glyph(p: QPainter, rect: QRectF, color: QColor, bg: QColor) -> None:
+    """齿轮：表示“设置”。"""
+    import math
+
+    _scaled(p, rect)
+    cx = cy = 12.0
+    pen = QPen(color, 1.9)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    for i in range(8):
+        ang = math.radians(i * 45.0 + 22.5)
+        p.drawLine(
+            QPointF(cx + 5.9 * math.cos(ang), cy + 5.9 * math.sin(ang)),
+            QPointF(cx + 8.9 * math.cos(ang), cy + 8.9 * math.sin(ang)),
+        )
+    p.drawEllipse(QPointF(cx, cy), 6.1, 6.1)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
+    p.restore()
+
+
 # ── 应用图标 ────────────────────────────────────────────────────────────
 def _paint_logo(p: QPainter, size: float, rounded: bool = True) -> None:
     rect = QRectF(0, 0, size, size)
