@@ -42,6 +42,23 @@ def run_preview(app, outdir: str) -> int:
     add(lambda: win.preview_apply("balanced", 96, 88, 5310, 5120), 60)
     add(snap("04_hot.png"), 560)
 
+    # 显示输出：热切换可用时的混合输出状态（详情见面板右侧拨动开关）
+    add(
+        lambda: win.preview_set_display(
+            {
+                "effective": "hybrid",
+                "source": "dds",
+                "bios": "Enabled",
+                "igpu": True,
+                "hot": True,
+                "pending": None,
+                "dds": {"supported": True, "auto": True, "mux": 1, "kmd": 0, "sr": 0},
+            }
+        ),
+        380,
+    )
+    add(snap("07_display_hybrid.png"), 520)
+
     add(lambda: win.preview_apply("gmode", None, None, None, None), 60)
     add(snap("05_nodata.png"), 520)
 

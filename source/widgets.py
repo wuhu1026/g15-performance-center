@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QDialog,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from icons import paint_bolt, paint_mode_glyph
+from icons import paint_bolt, paint_display_glyph, paint_mode_glyph
 from theme import (
     COLOR_BAD,
     COLOR_OK,
@@ -1094,4 +1095,530 @@ class LinkButton(QAbstractButton):
             Qt.AlignmentFlag.AlignCenter,
             self._text,
         )
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class TextLink(QAbstractButton):
+    """低调的文字链接按钮（用于打开 NVIDIA 显示设置等次要入口）。"""
+
+    def __init__(
+        self,
+        text: str,
+        color: str = "#7C8FA9",
+        hover: str = "#9CC8FF",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._color = QColor(color)
+        self._hover_color = QColor(hover)
+        self._hover = False
+        self._font = font(11, 500)
+        fm = QFontMetricsF(self._font)
+        self.setFixedSize(int(fm.horizontalAdvance(text)) + 12, 18)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setFont(self._font)
+        p.setPen(self._hover_color if self._hover else self._color)
+        p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self._text)
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class SegmentedToggle(QWidget):
+    """两段式拨动选择（混合输出 / 独显直连）。点击只发信号，由外部确认后再改值。"""
+
+    chosen = Signal(str)
+
+    def __init__(
+        self,
+        options: list[tuple[str, str]],
+        parent: QWidget | None = None,
+        accent: tuple[str, str] = ("#4E9EFF", "#5FD0FF"),
+    ) -> None:
+        super().__init__(parent)
+        self._options = [(str(k), str(v)) for k, v in options]
+        self._keys = [k for k, _ in self._options]
+        self._seg_w = 88.0
+        self._pad = 2.0
+        self._value: str | None = None
+        self._enabled = True
+        self._hover_idx = -1
+        self._pressed_idx = -1
+        self._accent = (QColor(accent[0]), QColor(accent[1]))
+        self._pos = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(170)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        self.setFixedSize(int(self._seg_w * len(self._options) + self._pad * 2), 32)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    # ---- 接口 ----
+    def value(self) -> str | None:
+        return self._value
+
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    def set_value(self, key: str | None, animate: bool = True) -> None:
+        if key not in self._keys:
+            key = None
+        if key == self._value:
+            return
+        self._value = key
+        if key is None:
+            self.update()
+            return
+        target = float(self._keys.index(key))
+        if not animate:
+            self._anim.stop()
+            self._pos = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(float(self._pos))
+        self._anim.setEndValue(target)
+        self._anim.start()
+        self.update()
+
+    def set_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._enabled == enabled:
+            return
+        self._enabled = enabled
+        self._hover_idx = -1
+        self._pressed_idx = -1
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if enabled
+            else Qt.CursorShape.ArrowCursor
+        )
+        self.update()
+
+    def set_accent(self, c1: QColor, c2: QColor) -> None:
+        self._accent = (QColor(c1), QColor(c2))
+        self.update()
+
+    # ---- 内部 ----
+    def _on_anim(self, value) -> None:
+        self._pos = float(value)
+        self.update()
+
+    def _index_at(self, x: float) -> int:
+        seg = (float(self.width()) - self._pad * 2) / max(1, len(self._keys))
+        idx = int((x - self._pad) // seg)
+        return max(0, min(len(self._keys) - 1, idx))
+
+    # ---- 事件 ----
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        # 显式接收，避免冒泡到窗口拖动
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._enabled:
+                self._pressed_idx = self._index_at(event.position().x())
+            event.accept()
+            self.update()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self._pressed_idx
+            self._pressed_idx = -1
+            self.update()
+            if (
+                idx >= 0
+                and self._enabled
+                and idx == self._index_at(event.position().x())
+                and self.rect().contains(event.position().toPoint())
+            ):
+                key = self._keys[idx]
+                if key != self._value:
+                    self.chosen.emit(key)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._enabled:
+            idx = self._index_at(event.position().x())
+            if idx != self._hover_idx:
+                self._hover_idx = idx
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if self._enabled:
+            self._hover_idx = self._index_at(event.position().x())
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        super().leaveEvent(event)
+
+    # ---- 绘制 ----
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        track = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+        p.setBrush(QColor(255, 255, 255, 15))
+        p.drawRoundedRect(track, 15.0, 15.0)
+
+        n = max(1, len(self._keys))
+        seg = (w - self._pad * 2) / n
+        p.setOpacity(1.0 if self._enabled else 0.55)
+        if self._value is not None:
+            x = self._pad + seg * self._pos
+            thumb = QRectF(x + 1.0, self._pad + 1.0, seg - 2.0, h - self._pad * 2 - 2.0)
+            g = QLinearGradient(thumb.topLeft(), thumb.bottomRight())
+            g.setColorAt(0.0, self._accent[0])
+            g.setColorAt(1.0, self._accent[1])
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(g)
+            p.drawRoundedRect(thumb, 13.0, 13.0)
+
+        p.setFont(font(12, 600))
+        pos = float(self._pos) if self._value is not None else -10.0
+        for i, (key, label) in enumerate(self._options):
+            rect = QRectF(self._pad + seg * i + 4.0, 0.0, seg - 8.0, h)
+            if not self._enabled:
+                col = QColor("#C4D0E0") if key == self._value else QColor("#62728A")
+            else:
+                if i == self._pressed_idx:
+                    base = QColor("#EAF3FF")
+                elif i == self._hover_idx:
+                    base = QColor("#C9D8EC")
+                else:
+                    base = QColor("#8FA3BC")
+                # 随滑块位置在“未选中色 → 纯白”之间平滑过渡，避免动画途中文字闪烁
+                t = max(0.0, 1.0 - abs(pos - float(i)))
+                col = _lerp_color(base, QColor("#FFFFFF"), t)
+            p.setPen(col)
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class _GlyphTile(QWidget):
+    """卡片左侧的图标底块（圆角渐变 + 矢量图标）。"""
+
+    def __init__(
+        self,
+        kind: str = "display",
+        accent: tuple[str, str] = ("#4E9EFF", "#5FD0FF"),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._accent = (QColor(accent[0]), QColor(accent[1]))
+        self.setFixedSize(42, 42)
+
+    def set_accent(self, c1: QColor, c2: QColor) -> None:
+        self._accent = (QColor(c1), QColor(c2))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        a1, a2 = self._accent
+        tile = _mix(QColor("#19212E"), a1, 0.30)
+        p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+        p.setBrush(tile)
+        p.drawRoundedRect(QRectF(0.5, 0.5, 41.0, 41.0), 12.0, 12.0)
+        glyph_col = _mix(a1, QColor("#FFFFFF"), 0.62)
+        paint_display_glyph(p, QRectF(8.0, 8.0, 26.0, 26.0), glyph_col, tile)
+        p.end()
+
+
+# ────────────────────────────────────────────────────────────────────────
+class DisplayPanel(Card):
+    """显示输出面板：当前输出方式 + 混合/独显切换开关 + NVIDIA 设置入口。"""
+
+    chosen = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._busy = False
+        self._can_switch = False
+        self._accent = (QColor("#4E9EFF"), QColor("#5FD0FF"))
+        self.setFixedHeight(76)
+
+        h = QHBoxLayout(self)
+        h.setContentsMargins(20, 10, 16, 10)
+        h.setSpacing(14)
+
+        self._tile = _GlyphTile("display", ("#4E9EFF", "#5FD0FF"))
+        h.addWidget(self._tile, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self.lbl_title = QLabel("显示输出")
+        self.lbl_title.setFont(font(12, 600, spacing=1.4))
+        self.lbl_title.setStyleSheet(f"color: {TEXT_SOFT};")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(9)
+        self.lbl_mode = QLabel("正在读取…")
+        self.lbl_mode.setFont(font(17, 700))
+        self.lbl_mode.setStyleSheet("color: #F0F6FE;")
+        self.lbl_hint = QLabel("")
+        self.lbl_hint.setFont(font(11))
+        self.lbl_hint.setStyleSheet(f"color: {TEXT3};")
+        row.addWidget(self.lbl_mode)
+        row.addWidget(self.lbl_hint, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addStretch(1)
+        col.addWidget(self.lbl_title)
+        col.addSpacing(2)
+        col.addLayout(row)
+        h.addLayout(col, 1)
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(2)
+        self.toggle = SegmentedToggle(
+            [("hybrid", "混合输出"), ("dgpu", "独显直连")],
+            accent=("#4E9EFF", "#5FD0FF"),
+        )
+        self.toggle.chosen.connect(self._on_toggle_chosen)
+        right.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignRight)
+        self.link = TextLink("NVIDIA 显示设置")
+        right.addWidget(self.link, 0, Qt.AlignmentFlag.AlignRight)
+        h.addLayout(right)
+
+        self.setToolTip(
+            "显示输出：决定内屏由核显（混合输出）还是独显（独显直连）驱动。\n"
+            "· 由 BIOS 的 Enable Hybrid Graphics / Advanced Optimus 决定是否允许混合输出；\n"
+            "· 开启混合输出并重启后，可在本机热切换（无需重启）；\n"
+            "· 也可点右下「NVIDIA 显示设置」在 NVIDIA 控制面板 → 3D 设置 → 管理显示模式 中切换。"
+        )
+
+    # ---- 接口 ----
+    def set_accent(self, c1: QColor, c2: QColor) -> None:
+        self._accent = (QColor(c1), QColor(c2))
+        self._tile.set_accent(c1, c2)
+        self.toggle.set_accent(c1, c2)
+        self.update()
+
+    def set_state(
+        self,
+        effective: str | None,
+        name: str,
+        hint: str,
+        can_switch: bool = False,
+        busy: bool = False,
+    ) -> None:
+        self._busy = bool(busy)
+        self._can_switch = bool(can_switch)
+        self.lbl_mode.setText(name)
+        self.lbl_hint.setText(hint)
+        if effective in ("hybrid", "dgpu"):
+            self.toggle.set_value(effective, animate=True)
+        else:
+            self.toggle.set_value(None)
+        self.toggle.set_enabled(self._can_switch and not self._busy)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self.toggle.set_enabled(self._can_switch and not self._busy)
+        if self._busy:
+            self.lbl_hint.setText("正在切换，请稍候…")
+
+    def _on_toggle_chosen(self, key: str) -> None:
+        if self._busy or not self._can_switch:
+            return
+        self.chosen.emit(key)
+
+
+# ────────────────────────────────────────────────────────────────────────
+class DialogButton(QAbstractButton):
+    """弹窗按钮：普通（浅描边）/ 主要（主题渐变）。"""
+
+    def __init__(
+        self,
+        text: str,
+        primary: bool = False,
+        accent: str = "#4E9EFF",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._primary = primary
+        self._accent = QColor(accent)
+        self._hover = False
+        self._font = font(12, 600 if primary else 500)
+        fm = QFontMetricsF(self._font)
+        self.setFixedSize(max(76, int(fm.horizontalAdvance(text)) + 34), 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        if self._primary:
+            c1 = self._accent
+            if self._hover:
+                c1 = _mix(c1, QColor("#FFFFFF"), 0.16)
+            c2 = _mix(self._accent, QColor("#FFFFFF"), 0.34)
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            g.setColorAt(0.0, c1)
+            g.setColorAt(1.0, c2)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(g)
+            p.drawRoundedRect(r, 10.0, 10.0)
+            p.setPen(QColor("#FFFFFF"))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+            p.setBrush(QColor(255, 255, 255, 26 if self._hover else 14))
+            p.drawRoundedRect(r, 10.0, 10.0)
+            p.setPen(QColor("#D6E2F2") if self._hover else QColor("#B7C6DA"))
+        p.setFont(self._font)
+        p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self._text)
+        p.end()
+
+
+class _DialogCard(QWidget):
+    """弹窗卡片底：深色渐变 + 细描边。"""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 18.0, 18.0)
+        g = QLinearGradient(0.0, 0.0, 0.0, float(self.height()))
+        g.setColorAt(0.0, QColor("#18212F"))
+        g.setColorAt(1.0, QColor("#0E141D"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(g)
+        p.drawPath(path)
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        p.end()
+
+
+class ChoiceDialog(QDialog):
+    """自绘圆角弹窗：标题 + 多行说明 + 若干按钮，返回被点击按钮的 key。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        title: str,
+        body: str,
+        buttons: list[tuple[str, str, bool]],
+        accent: str = "#4E9EFF",
+        width: int = 450,
+    ) -> None:
+        super().__init__(parent)
+        self.choice: str | None = None
+        self.setWindowFlags(
+            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setWindowTitle(title)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 18, 18, 18)
+        card = _DialogCard(self)
+        outer.addWidget(card)
+        self._card = card
+
+        v = QVBoxLayout(card)
+        v.setContentsMargins(26, 22, 26, 20)
+        v.setSpacing(0)
+
+        lbl_title = QLabel(title)
+        lbl_title.setFont(font(16, 600))
+        lbl_title.setStyleSheet("color: #F2F7FE;")
+        v.addWidget(lbl_title)
+        v.addSpacing(10)
+
+        lbl_body = QLabel(body)
+        lbl_body.setFont(font(12))
+        lbl_body.setWordWrap(True)
+        lbl_body.setStyleSheet("color: #A9B8CD;")
+        lbl_body.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        v.addWidget(lbl_body)
+        v.addSpacing(20)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addStretch(1)
+        for key, text, primary in buttons:
+            btn = DialogButton(text, primary=primary, accent=accent)
+            btn.clicked.connect(lambda _checked=False, k=key: self._choose(k))
+            row.addWidget(btn)
+        v.addLayout(row)
+
+        self.setFixedWidth(width + 36)
+
+    def _choose(self, key: str) -> None:
+        self.choice = key
+        self.accept()
+
+    def exec_choice(self) -> str | None:
+        self.layout().activate()
+        self.adjustSize()
+        self.exec()
+        return self.choice
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(self._card.geometry())
+        m = 18
+        for i in range(m, 0, -1):
+            t = i / float(m)
+            alpha = int(84 * (1.0 - t) ** 2.2)
+            if alpha <= 0:
+                continue
+            p.setBrush(QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(
+                r.adjusted(-i, -i + 3.0, i, i + 3.0),
+                18.0 + i * 0.6,
+                18.0 + i * 0.6,
+            )
         p.end()

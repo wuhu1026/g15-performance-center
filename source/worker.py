@@ -8,6 +8,7 @@ import time
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from backend import BackendError, DeviceInfo, Mode, ThermalBackend, read_device_info
+from display import DisplayManager
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,7 @@ FAILSAFE_GPU_TEMP = 85
 FAILSAFE_TRIGGER_DELAY = 8.0     # 连续高温超过该秒数才触发
 FAILSAFE_RESTORE_DELAY = 60.0    # 温度恢复正常并持续该秒数后切回原模式
 POLL_INTERVAL_MS = 1000
+DISPLAY_REFRESH_POLLS = 6        # 每 6 次轮询刷新一次显示输出状态（约 6 秒）
 
 
 class BackendWorker(QObject):
@@ -28,12 +30,16 @@ class BackendWorker(QObject):
         telemetry(dict)                    每秒一次的传感器数据
         modeApplied(key, ok, reason)       模式切换结果；reason: user/startup/failsafe/failsafe-restore
         fansApplied(ok)                    自定义风扇转速写入结果
+        displayState(dict)                 显示输出状态（独显直连 / 混合输出）
+        displayApplied(target, ok, msg, needs_reboot)  显示输出切换结果
     """
 
     ready = Signal(bool, str, str)
     telemetry = Signal(dict)
     modeApplied = Signal(str, bool, str)
     fansApplied = Signal(bool)
+    displayState = Signal(dict)
+    displayApplied = Signal(str, bool, str, bool)
 
     def __init__(self) -> None:
         super().__init__()
@@ -43,6 +49,9 @@ class BackendWorker(QObject):
         self._tripped_prev: Mode | None = None
         self._high_since: float | None = None
         self._last_high_ts = 0.0
+        self._display: DisplayManager | None = None
+        self._display_tick = 0
+        self._display_busy = False
 
     # ------------------------------------------------------------------
     @Slot()
@@ -69,6 +78,11 @@ class BackendWorker(QObject):
         self._timer.setInterval(POLL_INTERVAL_MS)
         self._timer.timeout.connect(self._poll)
         self._timer.start()
+        try:
+            self._display = DisplayManager()
+        except Exception:
+            log.exception("显示输出模块初始化失败")
+            self._display = None
         log.info("后端就绪，机型=%s，风扇=%s", info.label, self.backend.fans)
         self.ready.emit(True, f"{len(self.backend.fans)} 路风扇已接管", info.label)
         self._poll()
@@ -134,6 +148,71 @@ class BackendWorker(QObject):
             except Exception:
                 log.exception("退出时恢复平衡模式失败")
 
+    # ────────────────────────── 显示输出（独显直连 / 混合输出） ──────────────────────────
+    @Slot()
+    def refresh_display(self) -> None:
+        if self._display_busy or self._display is None:
+            return
+        self._emit_display_state()
+
+    def _emit_display_state(self) -> dict | None:
+        try:
+            state = self._display.read_state()
+        except Exception:
+            log.exception("读取显示输出状态失败")
+            return None
+        self.displayState.emit(state)
+        return state
+
+    @Slot(str)
+    def request_display_mode(self, target: str) -> None:
+        if self._display is None:
+            self.displayApplied.emit(target, False, "显示输出模块未初始化", False)
+            return
+        if target not in ("dgpu", "hybrid"):
+            self.displayApplied.emit(target, False, "未知的显示目标", False)
+            return
+        self._display_busy = True
+        try:
+            state = self._display.read_state()
+            current = state.get("effective")
+            hot = bool(state.get("hot"))
+            if target == current:
+                self.displayState.emit(state)
+                self.displayApplied.emit(target, True, "", False)
+                return
+            if hot:
+                log.info("热切换显示输出 -> %s", target)
+                ok, msg = self._display.set_dds(target)
+                needs_reboot = False
+            else:
+                want_dgpu = target == "dgpu"
+                log.info(
+                    "修改 BIOS HybridGraphics -> %s（重启生效）",
+                    "Disabled" if want_dgpu else "Enabled",
+                )
+                ok, msg = self._display.set_bios_hybrid(not want_dgpu)
+                needs_reboot = True
+            new_state = self._display.read_state()
+            self.displayState.emit(new_state)
+            self.displayApplied.emit(target, ok, msg, needs_reboot if ok else False)
+        except Exception as exc:
+            log.exception("切换显示输出异常")
+            self.displayApplied.emit(target, False, f"{exc}", False)
+        finally:
+            self._display_busy = False
+
+    @Slot()
+    def prepare_reboot(self) -> None:
+        """重启前把散热模式恢复为平衡，避免重启过程停留在 G 模式。"""
+        if self.backend is None:
+            return
+        try:
+            if self.backend.mode is not Mode.BALANCED:
+                self.backend.set_mode(Mode.BALANCED)
+        except Exception:
+            log.exception("重启前恢复平衡模式失败")
+
     # ------------------------------------------------------------------
     def _poll(self) -> None:
         if self.backend is None:
@@ -149,6 +228,13 @@ class BackendWorker(QObject):
             self._failsafe_step(data)
         except Exception:
             log.exception("高温保护逻辑异常")
+        self._display_tick += 1
+        if (
+            self._display is not None
+            and not self._display_busy
+            and self._display_tick % DISPLAY_REFRESH_POLLS == 1
+        ):
+            self._emit_display_state()
 
     def _failsafe_step(self, data: dict) -> None:
         if self.backend is None or not self._failsafe_enabled:

@@ -19,3 +19,4 @@ venv/
 
 # 工作区本地数据
 .workbuddy/
+.probe/

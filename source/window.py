@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import logging
+import subprocess
 import threading
 
 from PySide6.QtCore import (
@@ -31,9 +32,12 @@ from PySide6.QtWidgets import (
 )
 
 import autostart
+from display import describe_state, open_nvidia_settings
 from icons import app_icon, app_pixmap, tray_pixmap
 from theme import MODE_META, MODE_ORDER, TEXT3, font, mode_accent
 from widgets import (
+    ChoiceDialog,
+    DisplayPanel,
     FanPanel,
     GaugeCard,
     HeroCard,
@@ -49,7 +53,7 @@ log = logging.getLogger(__name__)
 
 APP_NAME = "G15 性能中心"
 WIN_W = 1010
-WIN_H = 640
+WIN_H = 720
 SHADOW_MARGIN = 16
 
 HOTKEY_ID = 0x4715
@@ -130,6 +134,7 @@ class MainWindow(QWidget):
     sig_request_mode = Signal(str, str)
     sig_request_fans = Signal(int, int)
     sig_set_failsafe = Signal(bool)
+    sig_request_display = Signal(str)
     sig_autostart_result = Signal(bool, str, bool)  # ok, detail, want_enabled
 
     def __init__(self, preview: bool = False) -> None:
@@ -152,6 +157,8 @@ class MainWindow(QWidget):
         self._tray_icon_key = None
         self._fan_warned = False
         self._autostart_busy = False
+        self._display_state: dict = {}
+        self._display_busy = False
         self._worker: BackendWorker | None = None
         self._thread: QThread | None = None
 
@@ -170,6 +177,19 @@ class MainWindow(QWidget):
             self._build_tray()
         self._apply_mode_ui(self._saved_mode, animate=False)
         self._bind_signals()
+        if preview:
+            self.preview_set_display(
+                {
+                    "effective": "dgpu",
+                    "source": "bios",
+                    "bios": "Disabled",
+                    "igpu": False,
+                    "hot": False,
+                    "pending": None,
+                }
+            )
+        else:
+            self._refresh_display_ui()
 
         # 热键消息过滤器（始终安装，是否生效由 _hotkey_ok 控制）
         if not self._preview:
@@ -301,6 +321,11 @@ class MainWindow(QWidget):
         root.addWidget(self.fan_panel)
         root.addSpacing(10)
 
+        # ── 显示输出（独显直连 / 混合输出） ──
+        self.display_panel = DisplayPanel()
+        root.addWidget(self.display_panel)
+        root.addSpacing(10)
+
         # ── 底部开关 ──
         footer = QHBoxLayout()
         footer.setSpacing(22)
@@ -337,6 +362,8 @@ class MainWindow(QWidget):
         self.sw_failsafe.toggled.connect(self._on_failsafe_toggled)
         self.sw_autostart.toggled.connect(self._on_autostart_toggled)
         self.btn_quit.clicked.connect(self.quit_app)
+        self.display_panel.chosen.connect(self._on_display_chosen)
+        self.display_panel.link.clicked.connect(self._open_nvidia_settings)
         self.fan_panel.slider_gpu.valueChanged.connect(self._on_slider_changed)
         self.fan_panel.slider_cpu.valueChanged.connect(self._on_slider_changed)
         self.fan_panel.slider_gpu.committed.connect(self._on_slider_committed)
@@ -431,6 +458,9 @@ class MainWindow(QWidget):
         self.sig_request_mode.connect(self._worker.request_mode)
         self.sig_request_fans.connect(self._worker.request_fans)
         self.sig_set_failsafe.connect(self._worker.set_failsafe)
+        self.sig_request_display.connect(self._worker.request_display_mode)
+        self._worker.displayState.connect(self._on_display_state)
+        self._worker.displayApplied.connect(self._on_display_applied)
         self._thread.start()
 
     @Slot(bool, str, str)
@@ -452,6 +482,10 @@ class MainWindow(QWidget):
             self.fan_panel.slider_gpu.set_active(False)
             self.fan_panel.slider_cpu.set_active(False)
             self.sw_failsafe.setEnabled(False)
+            self._display_state = {}
+            self.display_panel.set_state(
+                None, "未连接", "硬件接口未就绪，无法读取显示输出", can_switch=False
+            )
             self._refresh_hint()
             self._notify("G15 性能中心", "未能连接硬件散热接口，请查看程序日志。")
             return
@@ -520,6 +554,7 @@ class MainWindow(QWidget):
         self.fan_panel.set_mode(key)
         self.fan_panel.slider_gpu.set_accent(a1, a2)
         self.fan_panel.slider_cpu.set_accent(a1, a2)
+        self.display_panel.set_accent(a1, a2)
         self._refresh_tray()
         cpu = self._last_tel.get("cpu_temp")
         gpu = self._last_tel.get("gpu_temp")
@@ -737,6 +772,177 @@ class MainWindow(QWidget):
                 self._notify("开机自启", f"取消失败：{detail[:90]}")
         self._refresh_tray()
 
+    # ────────────────────────────── 显示输出 ──────────────────────────────
+    @Slot(dict)
+    def _on_display_state(self, state: dict) -> None:
+        self._display_state = dict(state or {})
+        self._refresh_display_ui()
+
+    def _refresh_display_ui(self) -> None:
+        state = self._display_state or {}
+        name, hint = describe_state(state)
+        effective = state.get("effective")
+        can = (
+            (self._ready or self._preview)
+            and not self._display_busy
+            and effective in ("dgpu", "hybrid")
+        )
+        self.display_panel.set_state(
+            effective if effective in ("dgpu", "hybrid") else None,
+            name,
+            hint,
+            can_switch=can,
+            busy=self._display_busy,
+        )
+
+    def _make_dialog(self, title: str, body: str, buttons, accent: str = "#4E9EFF"):
+        dlg = ChoiceDialog(self, title, body, buttons, accent=accent)
+        dlg.layout().activate()
+        dlg.adjustSize()
+        geo = self.frameGeometry()
+        dlg.move(
+            geo.center().x() - dlg.width() // 2,
+            geo.center().y() - dlg.height() // 2,
+        )
+        return dlg
+
+    @Slot(str)
+    def _on_display_chosen(self, target: str) -> None:
+        if self._preview or self._display_busy:
+            return
+        if not self._ready:
+            return
+        state = self._display_state or {}
+        current = state.get("effective")
+        if current not in ("dgpu", "hybrid") or target == current:
+            return
+        hot = bool(state.get("hot"))
+        if hot:
+            if target == "dgpu":
+                body = (
+                    "将切换到「独显直连」：内屏改由 NVIDIA 显卡直接输出，"
+                    "游戏与高负载场景延迟更低、帧数更稳。\n\n"
+                    "切换时屏幕会黑屏闪烁约 1~2 秒，正在运行的 3D 游戏或程序可能闪退；"
+                    "无需重启，随时可以切回混合输出。"
+                )
+            else:
+                body = (
+                    "将切换到「混合输出」：内屏改由核显输出，独显按需渲染，"
+                    "日常使用更省电。\n\n"
+                    "切换时屏幕会黑屏闪烁约 1~2 秒，正在运行的 3D 程序可能闪退；无需重启。"
+                )
+            dlg = self._make_dialog(
+                "切换显示输出",
+                body,
+                [("cancel", "取消", False), ("ok", "立即切换", True)],
+                accent="#4E9EFF",
+            )
+        else:
+            if target == "hybrid":
+                body = (
+                    "当前为独显直连（由 BIOS 锁定）。改为混合输出需要修改 BIOS 设置：\n"
+                    "Enable Hybrid Graphics / Advanced Optimus → Enabled，重启电脑后生效。\n\n"
+                    "重启后系统会回到混合输出，并可由 NVIDIA 驱动接管更灵活的切换。"
+                )
+            else:
+                body = (
+                    "当前为混合输出。改为独显直连需要修改 BIOS 设置：\n"
+                    "Enable Hybrid Graphics / Advanced Optimus → Disabled，重启电脑后生效。\n\n"
+                    "独显直连性能更强，但整机功耗与温度会略高。"
+                )
+            dlg = self._make_dialog(
+                "切换显示输出（需重启）",
+                body,
+                [("cancel", "取消", False), ("ok", "修改 BIOS 设置", True)],
+                accent="#FF9A3D",
+            )
+        if dlg.exec_choice() != "ok":
+            return
+        self._display_busy = True
+        self._refresh_display_ui()
+        self.display_panel.set_busy(True)
+        self.sig_request_display.emit(target)
+
+    @Slot(str, bool, str, bool)
+    def _on_display_applied(
+        self, target: str, ok: bool, msg: str, needs_reboot: bool
+    ) -> None:
+        self._display_busy = False
+        name = "独显直连" if target == "dgpu" else "混合输出"
+        if ok:
+            if needs_reboot and not self._preview:
+                dlg = self._make_dialog(
+                    "BIOS 设置已修改",
+                    f"显示输出已设置为「{name}」，重启电脑后生效。\n\n"
+                    "重启前会自动把散热模式恢复为平衡模式；请先保存正在编辑的文档与游戏进度。",
+                    [("later", "稍后手动重启", False), ("reboot", "立即重启", True)],
+                    accent="#FF9A3D",
+                )
+                if dlg.exec_choice() == "reboot":
+                    self._reboot_now()
+                    return
+            elif not needs_reboot:
+                self._notify("显示输出", f"已切换到「{name}」（无需重启）")
+        else:
+            log.error("切换显示输出失败: %s", msg)
+            state = self._display_state or {}
+            manual_value = "Enabled" if target == "hybrid" else "Disabled"
+            extra = (
+                "也可以先点「NVIDIA 显示设置」，在 3D 设置 → 管理显示模式 里切换。\n\n"
+                if state.get("hot")
+                else ""
+            )
+            dlg = self._make_dialog(
+                "切换失败",
+                f"未能自动切换显示输出：{msg or '未知错误'}\n\n"
+                f"{extra}手动设置方法：重启后连续按 F2 进入 BIOS → 左侧选 Display → "
+                f"将 Enable Hybrid Graphics / Advanced Optimus 改为 {manual_value} → "
+                "Apply Changes → Exit。",
+                [("ok", "知道了", True)],
+                accent="#FF6A3D",
+            )
+            dlg.exec_choice()
+        self._refresh_display_ui()
+
+    def _reboot_now(self) -> None:
+        if self._preview:
+            return
+        log.info("用户确认：立即重启以应用显示输出设置")
+        try:
+            if (
+                self._worker is not None
+                and self._thread is not None
+                and self._thread.isRunning()
+            ):
+                QMetaObject.invokeMethod(
+                    self._worker,
+                    "prepare_reboot",
+                    Qt.ConnectionType.BlockingQueuedConnection,
+                )
+        except Exception:
+            log.exception("重启前恢复平衡模式失败")
+        try:
+            subprocess.Popen(
+                ["shutdown", "/r", "/t", "3"], creationflags=0x08000000
+            )
+        except Exception:
+            log.exception("调用重启命令失败")
+            self._notify("重启失败", "请手动重启电脑以应用显示输出设置。")
+            return
+        self.quit_app()
+
+    def _open_nvidia_settings(self) -> None:
+        if self._preview:
+            return
+
+        def work() -> None:
+            ok, msg = open_nvidia_settings()
+            if not ok:
+                log.warning("打开 NVIDIA 显示设置失败: %s", msg)
+                self._notify("NVIDIA 显示设置", msg)
+
+        threading.Thread(target=work, name="OpenNvSettings", daemon=True).start()
+
     # ────────────────────────────── 窗口行为 ──────────────────────────────
     def show_main(self) -> None:
         self.show()
@@ -858,3 +1064,8 @@ class MainWindow(QWidget):
                 "gpu_rpm": 3600,
             }
         )
+
+    def preview_set_display(self, state: dict) -> None:
+        """仅用于离线截图：直接设置显示输出状态。"""
+        self._display_state = dict(state or {})
+        self._refresh_display_ui()

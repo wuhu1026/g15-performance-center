@@ -27,6 +27,9 @@
 - **G 键重新可用**：全局热键，按一下切 G 模式、再按一下切回；最小化到托盘也生效，并弹出系统通知
 - **高温保护**：CPU ≥ 95°C 或 GPU ≥ 85°C 持续 8 秒自动切 G 模式，恢复 60 秒后切回原模式
 - **系统托盘**：图标随模式变色，右键菜单快速切换 / 退出，双击打开主界面
+- **显示输出切换（独显直连 / 混合输出）**：读取戴尔 BIOS 的 `HybridGraphics`（MUX 开关）与 NVIDIA
+  动态显示切换（DDS / Advanced Optimus）状态；BIOS 切换会提示重启，DDS 可用时可免重启热切换；
+  也提供打开 NVIDIA 控制面板「管理显示模式」的入口
 - **开机自启**：优先注册任务计划，失败时自动降级为启动文件夹快捷方式
 - **单实例运行**：重复启动会唤起已有窗口；设置自动保存
 
@@ -35,7 +38,10 @@
 1. 下载 `G15性能中心.exe`（或从源码自行构建），放到任意目录。
 2. 双击运行，在 UAC 提示中点「是」（访问 BIOS 散热接口需要管理员权限）。
 3. 点卡片切换模式；按键盘上的 **G 键**（F9 上方带 G 标的键）可在 G 模式与当前模式间切换。
-4. 关闭窗口（✕ / 最小化）只缩小到托盘，**退出程序**请点右下角「退出程序」或托盘右键菜单。
+4. 底部「显示输出」面板可切换 **混合输出 / 独显直连**：由 BIOS 的
+   `Enable Hybrid Graphics / Advanced Optimus` 控制，修改后需重启生效（程序会先确认并提示重启）；
+   在混合输出且 NVIDIA 动态显示切换可用时，可免重启热切换。
+5. 关闭窗口（✕ / 最小化）只缩小到托盘，**退出程序**请点右下角「退出程序」或托盘右键菜单。
 5. 退出时程序会自动把机器恢复为「平衡模式」，不会留下风扇全速的状态。
 
 更完整的说明（注意事项、卸载方法等）见 [`使用说明.txt`](使用说明.txt)。
@@ -82,6 +88,7 @@ source/
   widgets.py        自绘界面组件（模式卡片、环形仪表、风扇滑块、开关等）
   backend.py        WMI 散热接口封装（模式切换、温度/转速读取、风扇调速）
   worker.py         后台线程：周期采样与 WMI 调用，避免界面卡顿
+  display.py        显示输出控制：BIOS HybridGraphics 属性、NVIDIA DDS 热切换
   autostart.py      开机自启：schtasks → COM → 启动文件夹快捷方式
   icons.py / theme.py   矢量图标、配色与字体
   preview.py        离线界面预览（开发用）
@@ -103,6 +110,13 @@ source/
 - **G 键**：该键的扫描码映射为虚拟键 `0x80`，通过 `RegisterHotKey` 注册全局热键，
   再用 `QAbstractNativeEventFilter` 捕获 `WM_HOTKEY` 消息，无需键盘钩子
 - **界面**：PySide6 + 无边框窗口 + QPainter 全自绘，窗口为 1046×672 固定尺寸，深色玻璃质感
+- **显示输出（独显直连 / 混合输出）**：
+  - 戴尔 BIOS 属性：`root\dcim\sysman\biosattributes` → `EnumerationAttribute` 中的
+    `HybridGraphics`（Enabled = 允许混合输出 / Advanced Optimus，Disabled = 固件锁定独显直连）；
+    写入通过 `BIOSAttributeInterface.SetAttribute`，重启生效
+  - NVIDIA DDS 热切换：`nvcpl.dll` 的 `NvCplApiInit` / `NvCplApiGetInfo(0x17)` /
+    `NvCplApiSetSetting(0x332)` / `NvCplApiExecute(0x10000)` / `NvCplApiClose`，
+    仅在 BIOS 开启混合输出后可用，可在「自动选择 / 仅限 NVIDIA GPU」间免重启切换
 - **自启**：优先通过 `schtasks /create /xml` 注册登录触发的最高权限任务；被系统策略拦截时
   改用当前用户启动文件夹快捷方式（登录时会请求一次 UAC）
 - **单文件打包**：PyInstaller `--onefile --windowed --uac-admin`

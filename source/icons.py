@@ -90,6 +90,26 @@ def paint_mode_glyph(p: QPainter, key: str, rect: QRectF, color: QColor, bg: QCo
         paint_balance(p, rect, color, bg)
 
 
+def paint_display_glyph(p: QPainter, rect: QRectF, color: QColor, bg: QColor) -> None:
+    """显示器 + 内部 GPU 核心：表示“显示输出”。"""
+    _scaled(p, rect)
+    pen = QPen(color, 1.7)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(3.0, 3.4, 18.0, 12.2), 2.4, 2.4)
+    p.drawLine(QPointF(9.2, 19.6), QPointF(14.8, 19.6))
+    p.drawLine(QPointF(12.0, 15.8), QPointF(12.0, 19.6))
+    # 屏幕里的显示核心
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawRoundedRect(QRectF(8.0, 6.6, 8.0, 5.8), 1.6, 1.6)
+    p.setBrush(color)
+    p.drawEllipse(QPointF(12.0, 9.5), 1.55, 1.55)
+    p.restore()
+
+
 # ── 应用图标 ────────────────────────────────────────────────────────────
 def _paint_logo(p: QPainter, size: float, rounded: bool = True) -> None:
     rect = QRectF(0, 0, size, size)
